@@ -51,6 +51,10 @@ api.use("/ai", require("./routes/ai"));
 api.use("/compliance", require("./routes/compliance"));
 api.use("/reports", require("./routes/reports"));
 api.use("/staff", require("./routes/staff"));
+api.use("/network", require("./routes/network"));
+api.use("/payments", require("./routes/payments"));
+api.use("/verify", require("./routes/verify"));
+api.use("/health", require("./routes/health"));
 app.use("/api", api);
 
 app.use((_req, _res, next) => next(new HttpError(404, "Not found")));

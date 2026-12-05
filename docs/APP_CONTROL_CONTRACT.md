@@ -47,3 +47,26 @@ These must be the same in **both** repos: `lib/catalog.js` here, and `RemoteCont
 - `appConfig/*` can be read by anyone. Only NavGati admins (`admins/{uid}`) or this console's server can write it.
 - `accountControl/{uid}` can be read by that account and its staff. **Nobody** can write it from the app; only this console's server (Admin SDK) can.
 - `staff`, `incidents`, `dataRequests` and `grievances` are server-only. The app's security rules deny them by default.
+
+## Added in v3 (old Master Control features + Surepass)
+
+| What the console writes | Where | The app reads it as |
+|---|---|---|
+| Plan, add-ons, extra users / vehicle blocks | `users/{uid}.subscription.{tier, expiryDate, addOns[], extraUsers, extraVehicleBlocks}` | `SubscriptionInfo` (add-on ids = `kAlaCarteFeatures`) |
+| Broadcast audience and type | `broadcasts/{id}.target` (`all_users` / `paid_tier`) and `.data.type` | FCM topic + inbox (paid-only hidden from Free accounts) |
+| Driver blacklist, badge, trust | `users/{uid}/drivers/{id}.{isBlacklisted, blacklistReason, isVerifiedBadge, trustPoints, violations}` | `Driver` model; blacklisted drivers greyed out |
+| Complaint decision + points | `complaints/{id}.{status, adminNote, appliedPoints}`; points on the driver or `partyTrust/{owner}_{Name}` | same rules as `FirebaseService.resolveComplaint` |
+| Party blacklist by name | `partyTrust/global_{Name}` | consignor blacklist check |
+| Load edits / removal | `marketLoads/{id}.{targetPrice, status (BidStatus index), materialType, weightTons}` | `MarketLoad` |
+| KredX decision | `kredxApplications/{id}.{status (KredXStatus index), approvedAmount}` | `KredXApplication` |
+| Trip correction (super admin) | `users/{uid}/ledgers/{id}.{tripPhase, isInTransit, freightBilled, paymentReceived, vehicleNo, adminEdit}` | `TripLedger` |
+| Manual payments | `adminPayments/{id}` | not read by the app |
+
+### Surepass document checks
+| Collection | Written by | Read by |
+|---|---|---|
+| `verifications/{type}__{uid}__{subjectId}` | app Cloud Functions + this server | the company (own results), NavGati admins, this console |
+| `verifyCache`, `verifySessions`, `verifyRate`, `verifyUsage`, `verifySettings` | server only | nobody from the app (rules: closed) |
+
+`subjectId` is `fleet_{vehicleId}`, `driver_{driverId}`, `profile` or `party_{partyTrustId}`.
+New app field: `users/{uid}/drivers/{id}.dob` (yyyy-mm-dd), needed for the licence check.

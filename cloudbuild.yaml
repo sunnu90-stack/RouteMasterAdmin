@@ -22,9 +22,12 @@ steps:
       - --region=${_REGION}
       - --service-account=routemaster-admin@$PROJECT_ID.iam.gserviceaccount.com
       - --allow-unauthenticated
+      # Cost guardrails: shuts down to zero when idle, never more than 2 copies.
       - --min-instances=0
-      - --max-instances=3
+      - --max-instances=2
+      - --concurrency=40
       - --memory=512Mi
       - --set-env-vars=GOOGLE_CLOUD_PROJECT=$PROJECT_ID
+      - --set-secrets=SUREPASS_TOKEN=SUREPASS_TOKEN:latest
 images:
   - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID

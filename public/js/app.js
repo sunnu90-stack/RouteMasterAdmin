@@ -119,23 +119,32 @@
 
   // ── navigation ────────────────────────────────────────────────
   const PAGES = [
-    {group: "Overview"},
+    {group: "Monitor"},
     {id: "overview", title: "Overview", perm: "reports.view", render: renderOverview},
+    {id: "activity", title: "Live activity", perm: "ops.view", render: renderActivity},
     {group: "App"},
     {id: "control", title: "App control", perm: "control.view", render: renderControl},
     {id: "broadcasts", title: "Broadcasts", perm: "broadcast.view", render: renderBroadcasts},
     {group: "Business"},
     {id: "companies", title: "Companies & plans", perm: "users.view", render: renderCompanies},
-    {id: "operations", title: "Operations", perm: "ops.view", render: renderOperations},
-    {id: "fleet", title: "Fleet & tracking", perm: "fleet.view", render: renderFleet},
-    {id: "ai", title: "AI usage", perm: "ai.view", render: renderAi},
-    {group: "Compliance"},
+    {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments},
+    {id: "operations", title: "Operations", perm: "ops.view", render: renderOperations, badge: "ops"},
+    {group: "Network"},
+    {id: "trips", title: "Trips", perm: "network.view", render: () => renderNetwork("trips")},
+    {id: "drivers", title: "Drivers", perm: "network.view", render: () => renderNetwork("drivers")},
+    {id: "vehicles", title: "Vehicles", perm: "network.view", render: () => renderNetwork("vehicles")},
+    {id: "fleet", title: "Live tracking", perm: "fleet.view", render: renderFleet},
+    {group: "Governance"},
+    {id: "verify", title: "Document checks", perm: "verify.view", render: renderVerify, badge: "verify"},
     {id: "compliance", title: "DPDP compliance", perm: "compliance.view", render: renderCompliance},
     {id: "audit", title: "Audit log", perm: "audit.view", render: renderAudit},
-    {group: "Admin"},
+    {group: "Platform"},
+    {id: "ai", title: "AI usage", perm: "ai.view", render: renderAi},
     {id: "reports", title: "Reports & exports", perm: "reports.view", render: renderReports},
+    {id: "health", title: "System health", perm: "health.view", render: renderHealth},
     {id: "staff", title: "Staff & roles", perm: "staff.manage", render: renderStaff},
   ];
+  const BADGES = {};
 
   function buildNav() {
     const nav = $("#nav");
@@ -145,7 +154,8 @@
       if (p.group) { pendingGroup = p.group; continue; }
       if (!can(p.perm)) continue;
       if (pendingGroup) { html += `<div class="group">${esc(pendingGroup)}</div>`; pendingGroup = null; }
-      html += `<a href="#${p.id}" data-id="${p.id}">${esc(p.title)}</a>`;
+      const b = p.badge && BADGES[p.badge] ? `<span class="bdg">${esc(BADGES[p.badge])}</span>` : "";
+      html += `<a href="#${p.id}" data-id="${p.id}">${esc(p.title)}${b}</a>`;
     }
     nav.innerHTML = html;
   }
@@ -160,47 +170,81 @@
     document.title = p.title + " · RouteMaster Admin";
     $(".side").classList.remove("open");
     loading();
-    p.render().catch((e) => setPage(`<div class="note warn">${esc(e.message)}</div>`));
+    const btn = $("#refresh");
+    btn.classList.add("spin");
+    btn.disabled = true;
+    Promise.resolve().then(() => p.render())
+        .then(() => { $("#stamp").textContent = "Loaded " + new Date().toLocaleTimeString("en-IN", {hour: "2-digit", minute: "2-digit"}); })
+        .catch((e) => setPage(`<div class="note warn">${esc(e.message)}</div>`))
+        .finally(() => { btn.classList.remove("spin"); btn.disabled = false; });
   }
   window.addEventListener("hashchange", route);
+  // Nothing reloads by itself (keeps database reads and cost low).
+  // Pages load when opened and when Refresh is pressed.
+  $("#refresh").addEventListener("click", route);
+  const themeLabel = () => { $("#theme").textContent = document.documentElement.getAttribute("data-theme") === "light" ? "Dark mode" : "Light mode"; };
+  themeLabel();
+  $("#theme").addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("rm-theme", next); } catch (e) { /* private mode */ }
+    themeLabel();
+  });
   $("#menu").addEventListener("click", () => $(".side").classList.toggle("open"));
 
   // ── Overview ──────────────────────────────────────────────────
   async function renderOverview() {
     const d = await api("GET", "/dashboard");
     const tiers = ME.catalog.tiers;
-    const k = (n, l, cls = "") => `<div class="card kpi ${cls}"><div class="n">${num(n)}</div><div class="l">${esc(l)}</div></div>`;
+    const k = (n, l, cls = "", sub = "") => `<div class="card kpi ${cls}"><div class="n">${typeof n === "string" ? esc(n) : num(n)}</div><div class="l">${esc(l)}</div>${sub ? `<div class="s">${esc(sub)}</div>` : ""}</div>`;
     const ret = d.lastRetention;
     const retOk = ret && (Date.now() - new Date(ret.at).getTime()) < 36 * 3600e3;
+    BADGES.ops = (d.pendingComplaints || 0) + (d.kredxPending || 0) || "";
+    BADGES.verify = d.verifyReview || "";
+    buildNav();
+    document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.id === "overview"));
+    const su = d.signups;
+    const max = su ? Math.max(1, ...su.days.map((x) => x.count)) : 1;
+    const totalUsers = d.users || 0;
+    const rev = d.revenue;
     setPage(`
       <div class="grid">
-        ${k(d.users, "Companies (accounts)")}
+        ${k(d.users, "Companies (accounts)", "", su ? `${num(su.days.reduce((a, b) => a + b.count, 0))} new in 14 days` : "")}
+        ${k(d.paid, "Paid accounts", "tan", totalUsers ? Math.round((d.paid || 0) / totalUsers * 100) + "% conversion" : "")}
+        ${rev ? k(money(rev.total), "Est. monthly revenue", "tan", `${money(rev.plans)} plans + ${money(rev.addOns)} add-ons`) : ""}
+        ${k(d.openLoads, "Open loads on board", "blue")}
         ${k(d.trips, "Trips recorded")}
         ${k(d.vehicles, "Vehicles")}
         ${k(d.drivers, "Drivers")}
-        ${k(d.openLoads, "Open loads on board")}
-        ${k(d.liveSharing, "Vehicles sharing live")}
-        ${k(d.aiUsersToday, "Accounts using AI today")}
-        ${k(d.broadcasts30, "Broadcasts (30 days)")}
+        ${k(d.liveSharing, "Vehicles sharing live", "blue")}
       </div>
       <div class="section"><h2>Needs attention</h2><div class="grid">
-        ${k(d.pendingComplaints, "Complaints to review", d.pendingComplaints ? "warn" : "")}
-        ${k(d.kredxPending, "KredX to review", d.kredxPending ? "warn" : "")}
+        ${k(d.pendingComplaints, "Complaints to review", d.pendingComplaints ? "bad" : "")}
+        ${k(d.kredxPending, "KredX to decide", d.kredxPending ? "warn" : "")}
+        ${k(d.verifyReview, "Document checks to review", d.verifyReview ? "warn" : "")}
         ${k(d.onHold, "Accounts on hold")}
         ${k(d.openIncidents, "Open incidents", d.openIncidents ? "bad" : "")}
         ${k(d.openRequests, "Open data requests", d.openRequests ? "warn" : "")}
         ${k(d.openGrievances, "Open grievances", d.openGrievances ? "warn" : "")}
       </div></div>
       <div class="section grid two">
-        <div class="card"><h2>Plans</h2><p class="sub">Accounts per plan</p>
-          ${table([{label: "Plan", key: "name"}, {label: "Accounts", html: (r) => num(r.n)}],
-              tiers.map((t, i) => ({name: t, n: d.tiers[i]})))}</div>
+        <div class="card"><h2>Sign-ups — last 14 days</h2><p class="sub">${su ? num(su.days.reduce((a, b) => a + b.count, 0)) + " new · " + num(su.total) + " logins in total" : "Not available"}</p>
+          ${su ? `<div class="bars" style="margin-bottom:22px">${su.days.map((x) => `<div style="height:${Math.max(3, x.count / max * 100)}%" title="${esc(x.day)}: ${x.count}">${x.count ? `<em>${x.count}</em>` : ""}<span>${esc(x.day.slice(8))}</span></div>`).join("")}</div>` : ""}</div>
+        <div class="card"><h2>Plan mix</h2><p class="sub">Accounts per plan</p>
+          ${tiers.map((t, i) => { const n = d.tiers[i] || 0; const pct = totalUsers ? n / totalUsers * 100 : 0;
+            return `<div class="mix"><div class="h"><span>${esc(t)}</span><span class="mono">${num(n)} · ${Math.round(pct)}%</span></div><div class="meter"><i style="width:${pct}%"></i></div></div>`; }).join("")}</div>
+      </div>
+      <div class="section grid two">
+        <div><h2 style="font-size:15px;margin:0 0 10px">Newest accounts</h2>${su ? table([
+          {label: "Company", html: (r) => esc(r.companyName || "(no name)")},
+          {label: "Plan", html: (r) => pill(tiers[r.tier] || tiers[0], r.tier ? "tan" : "")},
+          {label: "Joined", html: (r) => fmtDate(r.at)}], su.newest, (r) => openCompany(r.uid)) : ""}</div>
         <div class="card"><h2>Automatic data deletion</h2><p class="sub">DPDP retention job, every night 2:30 AM</p>
           ${ret ? `<p>${pill(retOk ? "Running" : "Check", retOk ? "ok" : "warn")} Last run ${fmtDate(ret.at)}</p>
             <dl class="kv">${Object.entries(ret.details).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)} deleted</dd>`).join("")}</dl>` :
             `<p>${pill("No run recorded yet", "warn")}</p>`}</div>
       </div>
-      <p class="fine">Updated ${fmtDate(d.generatedAt)} · “—” means the number couldn't be read.</p>`);
+      <p class="fine">“—” means the number couldn't be read. Press Refresh for the latest numbers.</p>`);
   }
 
   // ── App control ───────────────────────────────────────────────
@@ -281,11 +325,15 @@
       ${send ? `<div class="card"><h2>New broadcast</h2><p class="sub">Goes as a push notification to every NavGati phone and appears in the in-app inbox.</p>
         <label>Title (max 65)<input id="bc-title" maxlength="65"></label>
         <label>Message (max 240)<textarea id="bc-body" maxlength="240"></textarea></label>
-        <div class="actions"><button class="btn primary" id="bc-send">Send to all users</button></div></div>` : ""}
+        <div class="row"><label>Audience<select id="bc-aud">${ME.catalog.audiences.map((a) => `<option value="${esc(a.key)}">${esc(a.name)}</option>`).join("")}</select></label>
+        <label>Type<select id="bc-type">${ME.catalog.broadcastTypes.map((t) => `<option value="${esc(t)}">${esc(t.charAt(0).toUpperCase() + t.slice(1))}</option>`).join("")}</select></label></div>
+        <div class="actions"><button class="btn primary" id="bc-send">Send broadcast</button></div></div>` : ""}
       <div class="section"><h2>Recent broadcasts</h2>
       ${table([
         {label: "Sent", html: (r) => fmtDate(r.sentAt)},
         {label: "Title", key: "title"}, {label: "Message", key: "body"},
+        {label: "Audience", html: (r) => pill(r.target === "paid_tier" ? "Paid only" : "Everyone", "info")},
+        {label: "Type", html: (r) => pill(r.type || "info", {warning: "bad", promo: "tan", update: "info"}[r.type] || "")},
         {label: "By", key: "sentByEmail"},
         {label: "Push", html: (r) => r.pushStatus ? pill(r.pushStatus, r.pushStatus === "sent" ? "ok" : r.pushStatus === "failed" || r.pushStatus === "rejected" ? "bad" : "") : "—"},
       ], list)}</div>`);
@@ -294,8 +342,9 @@
         const title = $("#bc-title").value.trim();
         const body = $("#bc-body").value.trim();
         if (!title) return toast("Please write a title.", true);
-        if (!confirm("Send this to every NavGati user now?")) return;
-        const r = await act(e.target, () => api("POST", "/broadcasts", {title, body}));
+        const target = $("#bc-aud").value;
+        if (!confirm(`Send this to ${target === "paid_tier" ? "every paid account" : "every NavGati user"} now?`)) return;
+        const r = await act(e.target, () => api("POST", "/broadcasts", {title, body, target, type: $("#bc-type").value}));
         if (r) { toast(r.ok ? "Sent." : "Saved, but the push failed: " + r.pushError, !r.ok); renderBroadcasts(); }
       };
     }
@@ -303,18 +352,21 @@
 
   // ── Companies ─────────────────────────────────────────────────
   async function renderCompanies() {
+    const edit = can("users.edit");
     setPage(`<div class="toolbar">
-        <input id="c-q" placeholder="Search company, phone, email, GSTIN, id">
+        <input id="c-q" placeholder="Search company name, phone, email, GSTIN or id">
         <select id="c-tier"><option value="">All plans</option>${ME.catalog.tiers.map((t, i) => `<option value="${i}">${esc(t)}</option>`).join("")}</select>
         <select id="c-status"><option value="">Any status</option><option value="active">Active</option><option value="suspended">On hold</option></select>
-        <button class="btn" id="c-go">Search</button></div><div id="c-list" class="empty">Loading…</div>`);
+        <button class="btn" id="c-go">Search</button><span class="sp"></span>
+        ${edit ? `<button class="btn" id="c-quick">Quick plan change</button>` : ""}</div><div id="c-list" class="empty">Loading…</div>`);
     const load = async () => {
       const qs = new URLSearchParams({q: $("#c-q").value, tier: $("#c-tier").value, status: $("#c-status").value});
       const d = await api("GET", "/users?" + qs);
-      $("#c-list").outerHTML = `<div id="c-list"><p class="fine">${num(d.total)} found${d.total > 500 ? " (first 500 shown)" : ""}</p>${table([
+      $("#c-list").outerHTML = `<div id="c-list"><p class="fine">${num(d.total)} found${d.limited ? " · showing the 100 most recently active — search to find others" : ""}</p>${table([
         {label: "Company", html: (r) => esc(r.companyName || "(no name)")},
         {label: "Phone", key: "phone"}, {label: "GSTIN", key: "gstin"},
-        {label: "Plan", html: (r) => pill(r.tierName, r.tier ? "info" : "")},
+        {label: "Plan", html: (r) => pill(r.tierName, r.tier ? "tan" : "") + (r.addOns.length ? ` <span class="fine">+${r.addOns.length} add-on${r.addOns.length > 1 ? "s" : ""}</span>` : "")},
+        {label: "₹/month", html: (r) => `<span class="mono">${money(r.monthly)}</span>`},
         {label: "Status", html: (r) => r.status === "suspended" ? pill("On hold", "bad") : pill("Active", "ok")},
         {label: "Features off", html: (r) => r.featuresOff.length ? esc(r.featuresOff.join(", ")) : "—"},
         {label: "Last update", html: (r) => fmtDate(r.updatedAt)},
@@ -322,7 +374,30 @@
     };
     $("#c-go").onclick = () => load().catch((e) => toast(e.message, true));
     $("#c-q").addEventListener("keydown", (e) => e.key === "Enter" && $("#c-go").click());
+    if (edit) $("#c-quick").onclick = quickPlan;
     await load();
+  }
+
+  // Change a plan by phone number or account id (old "Quick plan override").
+  function quickPlan() {
+    const m = modal(`<h2>Quick plan change</h2>
+      <div class="row"><label>Phone number or account id<input id="qp-q" placeholder="98765 43210"></label>
+      <label>New plan<select id="qp-tier">${ME.catalog.tiers.map((t, i) => `<option value="${i}">${esc(t)}</option>`).join("")}</select></label></div>
+      <label>Valid until (optional)<input id="qp-exp" type="date"></label>
+      <p class="fine" id="qp-who"></p>
+      <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn" id="qp-find">Find account</button><button class="btn primary" id="qp-save" disabled>Apply plan</button></div>`);
+    let found = null;
+    $("#qp-find", m).onclick = async (e) => {
+      found = await act(e.target, () => api("GET", "/users/lookup/one?q=" + encodeURIComponent($("#qp-q", m).value.trim())));
+      $("#qp-who", m).textContent = found ? `Found: ${found.companyName || "(no name)"} — currently ${found.tierName}` : "";
+      $("#qp-save", m).disabled = !found;
+    };
+    $("#qp-save", m).onclick = async (e) => {
+      if (!found) return;
+      const ok = await act(e.target, () => api("PUT", `/users/${encodeURIComponent(found.uid)}/plan`,
+        {tier: Number($("#qp-tier", m).value), expiryDate: $("#qp-exp", m).value}), "Plan changed. The app updates instantly.");
+      if (ok) closeModal();
+    };
   }
 
   async function openCompany(uid) {
@@ -332,6 +407,10 @@
     const edit = can("users.edit");
     const p = d.profile;
     const feats = ME.catalog.features;
+    setTimeout(() => document.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => {
+      closeModal();
+      location.hash = b.dataset.go + "/" + encodeURIComponent(uid);
+    })));
     m.innerHTML = `
       <h2>${esc(p.companyName || "(no company name)")}</h2>
       <p class="sub">${esc(uid)}</p>
@@ -343,9 +422,15 @@
         <dt>Data</dt><dd>${num(d.counts.trips)} trips · ${num(d.counts.vehicles)} vehicles · ${num(d.counts.drivers)} drivers · ${num(d.counts.loads)} loads · ${num(d.counts.kredx)} KredX</dd>
         <dt>Consents</dt><dd>${d.consents.length ? d.consents.map((c) => `${esc(c.version)}: ${Object.entries(c.purposes).map(([k, v]) => `${esc(k)} ${v ? "✔" : "✘"}`).join(", ")}`).join("<br>") : "—"}</dd>
       </dl>
-      <div class="section card"><h2>Plan</h2>
-        <div class="row"><label>Plan<select id="u-tier" ${edit ? "" : "disabled"}>${ME.catalog.tiers.map((t, i) => `<option value="${i}" ${d.subscription.tier === i ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+      <div class="actions" style="justify-content:flex-start">
+        ${can("network.view") ? `<button class="btn small" data-go="trips">Trips</button><button class="btn small" data-go="drivers">Drivers</button><button class="btn small" data-go="vehicles">Vehicles</button>` : ""}
+        ${can("verify.view") ? `<button class="btn small" data-go="verify">Document checks</button>` : ""}</div>
+      <div class="section card"><h2>Plan & add-ons</h2><p class="sub">Now ${money(d.subscription.monthly)}/month · ${esc(d.role || "")}</p>
+        <div class="row"><label>Plan<select id="u-tier" ${edit ? "" : "disabled"}>${ME.catalog.tiers.map((t, i) => `<option value="${i}" ${d.subscription.tier === i ? "selected" : ""}>${esc(t)} (${money(ME.catalog.tierPrices[i])})</option>`).join("")}</select></label>
         <label>Valid until<input id="u-exp" type="date" value="${esc(d.subscription.expiryDate)}" ${edit ? "" : "disabled"}></label></div>
+        ${ME.catalog.addOns.map((a) => `<div class="switch-row"><span>${esc(a.name)} <span class="fine">${money(a.price)}/month</span></span><label class="switch"><input type="checkbox" data-ao="${esc(a.id)}" ${d.subscription.addOns.includes(a.id) ? "checked" : ""} ${edit ? "" : "disabled"}><span></span></label></div>`).join("")}
+        <div class="row"><label>Extra users (${money(ME.catalog.extraUserPrice)} each)<input id="u-xu" type="number" min="0" value="${esc(d.subscription.extraUsers)}" ${edit ? "" : "disabled"}></label>
+        <label>Extra vehicle blocks of 10 (${money(ME.catalog.extraVehicleBlockPrice)} each)<input id="u-xv" type="number" min="0" value="${esc(d.subscription.extraVehicleBlocks)}" ${edit ? "" : "disabled"}></label></div>
         ${edit ? `<div class="actions"><button class="btn primary" id="u-plan">Save plan</button></div>` : ""}</div>
       <div class="section card"><h2>Account control</h2>
         <p class="sub">Applies to this company and its staff. ${d.control.updatedBy ? `Last change by ${esc(d.control.updatedBy)} ${fmtDate(d.control.updatedAt)}.` : ""}</p>
@@ -362,7 +447,10 @@
       <div class="actions"><button class="btn" data-close>Close</button></div>`;
     if (edit) {
       $("#u-plan").onclick = (e) => act(e.target, () => api("PUT", `/users/${encodeURIComponent(uid)}/plan`,
-        {tier: Number($("#u-tier").value), expiryDate: $("#u-exp").value}), "Plan saved. The app updates instantly.");
+        {tier: Number($("#u-tier").value), expiryDate: $("#u-exp").value,
+          addOns: [...document.querySelectorAll("[data-ao]")].filter((i) => i.checked).map((i) => i.dataset.ao),
+          extraUsers: Number($("#u-xu").value) || 0, extraVehicleBlocks: Number($("#u-xv").value) || 0}),
+      "Plan saved. The app updates instantly.");
       $("#u-ctl").onclick = (e) => {
         const features = {};
         document.querySelectorAll("[data-uf]").forEach((i) => { if (!i.checked) features[i.dataset.uf] = false; });
@@ -390,23 +478,48 @@
     const edit = can("ops.edit");
     if (tab === "complaints") {
       const rows = await api("GET", "/ops/complaints");
-      box.innerHTML = table([
+      const pending = rows.filter((r) => r.status === "pending");
+      box.innerHTML = `<p class="fine">${num(pending.length)} waiting · ${num(rows.length)} in total. Approving takes the points off the driver or party, the same way the app does (auto-blacklist at 0 points or 3 approved demerits).</p>` + table([
         {label: "Submitted", html: (r) => fmtDate(r.submittedAt)}, {label: "By", key: "reporterName"},
         {label: "Against", html: (r) => `${esc(r.targetName)} <span class="fine">(${esc(r.targetType)})</span>`},
-        {label: "Reason", key: "reason"}, {label: "Points", key: "suggestedPoints"},
+        {label: "Reason", key: "reason"}, {label: "Points", html: (r) => `<span class="mono">${esc(r.suggestedPoints || -10)}</span>`},
         {label: "Status", html: (r) => pill(r.status, r.status === "approved" ? "ok" : r.status === "rejected" ? "bad" : "warn")},
-      ], rows, (r) => {
+      ], [...pending, ...rows.filter((r) => r.status !== "pending")], (r) => {
+        const open = r.status === "pending" && edit;
         const m = modal(`<h2>Complaint against ${esc(r.targetName)}</h2>
-          <dl class="kv"><dt>Reporter</dt><dd>${esc(r.reporterName)}</dd><dt>Reason</dt><dd>${esc(r.reason)}</dd>
-          <dt>Trip / vehicle</dt><dd>${esc(r.tripId || "—")} / ${esc(r.vehicleNo || "—")}</dd><dt>Suggested points</dt><dd>${esc(r.suggestedPoints)}</dd>
-          <dt>Status</dt><dd>${esc(r.status)}</dd></dl>
-          ${edit ? `<label>Admin note<textarea id="cp-note">${esc(r.adminNote)}</textarea></label>
+          <dl class="kv"><dt>Reporter</dt><dd>${esc(r.reporterName)}</dd><dt>Against</dt><dd>${esc(r.targetName)} (${esc(r.targetType)})</dd><dt>Reason</dt><dd>${esc(r.reason)}</dd>
+          <dt>Load / vehicle</dt><dd>${esc(r.tripId || "—")} / ${esc(r.vehicleNo || "—")}</dd>
+          <dt>Status</dt><dd>${esc(r.status)}${r.adminNote ? " — " + esc(r.adminNote) : ""}</dd></dl>
+          ${open ? `<div class="row"><label>Points to apply (− takes away)<input id="cp-pts" type="number" min="-100" max="100" value="${esc(r.suggestedPoints || -10)}"></label>
+          <label id="cp-drv-wrap" class="hidden">Which driver?<select id="cp-drv"></select></label></div>
+          <label>Admin note<textarea id="cp-note">${esc(r.adminNote)}</textarea></label>
           <div class="actions"><button class="btn danger" id="cp-rej">Reject</button><button class="btn primary" id="cp-app">Approve</button></div>` : ""}
           <div class="actions"><button class="btn" data-close>Close</button></div>`);
-        if (!edit) return;
+        if (!open) return;
         const decide = (status) => async (e) => {
-          const ok = await act(e.target, () => api("PUT", "/ops/complaints/" + encodeURIComponent(r.id), {status, adminNote: $("#cp-note", m).value}), "Saved.");
-          if (ok) { closeModal(); renderOperations(); }
+          const body = {status, adminNote: $("#cp-note", m).value, points: Number($("#cp-pts", m).value)};
+          if (!$("#cp-drv-wrap", m).classList.contains("hidden")) body.driverPath = $("#cp-drv", m).value;
+          e.target.disabled = true;
+          try {
+            const res = await fetch("/api/ops/complaints/" + encodeURIComponent(r.id), {method: "PUT",
+              headers: {"Authorization": "Bearer " + await token(), "Content-Type": "application/json"}, body: JSON.stringify(body)});
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 409 && data.needDriver) {
+              const c = await api("GET", `/ops/complaints/${encodeURIComponent(r.id)}/drivers`);
+              if (!c.length) return toast("No drivers found for this fleet owner. Reject it, or blacklist the driver from the Drivers page.", true);
+              $("#cp-drv", m).innerHTML = c.map((x) => `<option value="${esc(x.path)}" ${x.exact ? "selected" : ""}>${esc(x.name || "(no name)")}${x.exact ? " ✓ same name" : ""}</option>`).join("");
+              $("#cp-drv-wrap", m).classList.remove("hidden");
+              return toast(data.error, true);
+            }
+            if (!res.ok) throw new Error(data.error || "Failed");
+            toast(status === "approved" ? (data.applied ? `Approved. Trust now ${data.applied.trustPoints}${data.applied.isBlacklisted ? " — blacklisted" : ""}.` : "Approved.") : "Rejected.");
+            closeModal();
+            renderOperations();
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            e.target.disabled = false;
+          }
         };
         $("#cp-app", m).onclick = decide("approved");
         $("#cp-rej", m).onclick = decide("rejected");
@@ -425,31 +538,79 @@
           <dl class="kv"><dt>Invoice</dt><dd>${money(r.invoiceAmount)}</dd><dt>Requested</dt><dd>${money(r.requestedAmount)}</dd><dt>Applied</dt><dd>${esc(r.appliedDate)}</dd></dl>
           <div class="row"><label>Status<select id="kx-st">${st.map((s, i) => `<option value="${i}" ${i === r.status ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></label>
           <label>Approved amount ₹<input id="kx-amt" type="number" min="0" value="${esc(r.approvedAmount)}"></label></div>
-          <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="kx-save">Save</button></div>`);
+          <div class="actions">
+            ${r.status === 1 || r.status === 2 ? `<button class="btn danger" data-kx="5">Reject</button><button class="btn" data-kx="3">Approve</button>` : ""}
+            ${r.status === 3 ? `<button class="btn" data-kx="4">Mark disbursed</button>` : ""}
+            <button class="btn" data-close>Cancel</button><button class="btn primary" id="kx-save">Save</button></div>`);
+        m.querySelectorAll("[data-kx]").forEach((b) => (b.onclick = () => {
+          $("#kx-st", m).value = b.dataset.kx;
+          if (b.dataset.kx === "3" && !Number($("#kx-amt", m).value)) $("#kx-amt", m).value = r.requestedAmount;
+          if (b.dataset.kx === "5" && !confirm("Reject this application?")) return;
+          $("#kx-save", m).click();
+        }));
         $("#kx-save", m).onclick = async (e) => {
           const ok = await act(e.target, () => api("PUT", "/ops/kredx/" + encodeURIComponent(r.id), {status: Number($("#kx-st", m).value), approvedAmount: Number($("#kx-amt", m).value)}), "Saved. The user sees it in the app.");
           if (ok) { closeModal(); renderOperations(); }
         };
       });
     } else if (tab === "loads") {
-      const rows = await api("GET", "/ops/loads");
-      box.innerHTML = table([
-        {label: "Posted", key: "postedDate"}, {label: "Route", key: "route"}, {label: "Material", key: "material"},
-        {label: "Vehicle", key: "vehicleType"}, {label: "Tons", key: "weightTons"}, {label: "Target", html: (r) => money(r.targetPrice)},
-        {label: "Bids", key: "bids"}, {label: "Status", html: (r) => pill(r.statusName, r.status === 0 ? "info" : "")}, {label: "By", key: "postedBy"},
-      ], rows, (r) => {
-        if (!edit) return;
-        const m = modal(`<h2>Remove load ${esc(r.route)}?</h2><p class="sub">For spam or fake loads. The poster sees it disappear.</p>
-          <label>Reason<input id="ld-reason" maxlength="200"></label>
-          <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="ld-del">Remove</button></div>`);
-        $("#ld-del", m).onclick = async (e) => {
-          const ok = await act(e.target, () => api("DELETE", "/ops/loads/" + encodeURIComponent(r.id), {reason: $("#ld-reason", m).value}), "Removed.");
-          if (ok) { closeModal(); renderOperations(); }
+      const all = await api("GET", "/ops/loads");
+      const st = ME.catalog.loadStatus;
+      box.innerHTML = `<div class="toolbar"><input id="ld-q" placeholder="Search route, material, poster">
+        <select id="ld-st"><option value="">All statuses</option>${st.map((x, i) => `<option value="${i}">${esc(x)}</option>`).join("")}</select>
+        <span class="sp"></span>${edit ? `<button class="btn danger" id="ld-purge">Remove loads older than 7 days</button>` : ""}</div><div id="ld-list"></div>`;
+      const ageDays = (r) => r.postedMs ? Math.floor((Date.now() - r.postedMs) / 864e5) : null;
+      const draw = () => {
+        const q = $("#ld-q").value.trim().toLowerCase();
+        const f = $("#ld-st").value;
+        const rows = all.filter((r) => (!q || `${r.route} ${r.material} ${r.postedBy}`.toLowerCase().includes(q)) && (f === "" || r.status === Number(f)));
+        $("#ld-list").innerHTML = `<p class="fine">${num(rows.length)} loads</p>` + table([
+          {label: "Posted", html: (r) => `${esc(r.postedDate)} ${ageDays(r) !== null ? pill(ageDays(r) + "d", ageDays(r) > 7 ? "bad" : "") : ""}`},
+          {label: "Route", html: (r) => `<b>${esc(r.route)}</b>${r.isBulk ? " " + pill("bulk", "info") : ""}`},
+          {label: "Material", key: "material"}, {label: "Vehicle", key: "vehicleType"},
+          {label: "Tons", key: "weightTons"}, {label: "Target", html: (r) => `<span class="mono">${money(r.targetPrice)}</span>`},
+          {label: "Bids", key: "bids"}, {label: "Status", html: (r) => pill(r.statusName, r.status === 0 ? "info" : r.status === 4 ? "bad" : "")},
+          {label: "By", html: (r) => esc(r.postedBy) + (r.verifiedPoster ? " " + pill("✓ KYC", "ok") : "")},
+        ], rows, (r) => {
+          if (!edit) return;
+          const m = modal(`<h2>Load ${esc(r.route)}</h2><p class="sub">Posted ${esc(r.postedDate)} by ${esc(r.postedBy)}</p>
+            <div class="row"><label>Target price ₹<input id="le-price" type="number" min="0" value="${esc(r.targetPrice)}"></label>
+            <label>Status<select id="le-st">${st.map((x, i) => `<option value="${i}" ${i === r.status ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label></div>
+            <div class="row"><label>Material<input id="le-mat" value="${esc(r.material)}"></label>
+            <label>Weight (tons)<input id="le-wt" type="number" min="0" value="${esc(r.weightTons)}"></label></div>
+            <div class="actions"><button class="btn primary" id="le-save">Save changes</button></div>
+            <div class="section card"><h2>Remove this load</h2><p class="sub">For spam or fake loads. The poster sees it disappear.</p>
+            <label>Reason<input id="ld-reason" maxlength="200"></label>
+            <div class="actions"><button class="btn danger" id="ld-del">Remove</button></div></div>
+            <div class="actions"><button class="btn" data-close>Close</button></div>`);
+          $("#le-save", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/ops/loads/" + encodeURIComponent(r.id), {targetPrice: Number($("#le-price", m).value),
+              status: Number($("#le-st", m).value), materialType: $("#le-mat", m).value, weightTons: Number($("#le-wt", m).value)}), "Load updated.");
+            if (ok) { closeModal(); renderOperations(); }
+          };
+          $("#ld-del", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("DELETE", "/ops/loads/" + encodeURIComponent(r.id), {reason: $("#ld-reason", m).value}), "Removed.");
+            if (ok) { closeModal(); renderOperations(); }
+          };
+        });
+      };
+      $("#ld-q").oninput = draw;
+      $("#ld-st").onchange = draw;
+      draw();
+      if (edit) {
+        $("#ld-purge").onclick = async (e) => {
+          const dry = await act(e.target, () => api("POST", "/ops/loads/purge", {days: 7}));
+          if (!dry) return;
+          if (!dry.wouldRemove) return toast("No loads older than 7 days.");
+          if (!confirm(`Remove ${dry.wouldRemove} loads posted more than 7 days ago? This can't be undone.`)) return;
+          const done = await act(e.target, () => api("POST", "/ops/loads/purge", {days: 7, confirm: true}));
+          if (done) { toast(`${done.removed} old loads removed.`); renderOperations(); }
         };
-      });
+      }
     } else {
       const rows = await api("GET", "/ops/trust");
-      box.innerHTML = table([
+      rows.sort((a, b) => (a.trustPoints ?? 100) - (b.trustPoints ?? 100));
+      box.innerHTML = (edit ? `<div class="toolbar"><span class="sp"></span><button class="btn danger" id="bl-add">Blacklist a party by name</button></div>` : "") + table([
         {label: "Party", key: "partyName"}, {label: "GSTIN", key: "gstin"}, {label: "Points", key: "trustPoints"},
         {label: "Blacklisted", html: (r) => r.isBlacklisted ? pill("Yes", "bad") : "—"}, {label: "Reason", key: "blacklistReason"},
         {label: "Verified", html: (r) => r.isVerified ? pill("Verified", "ok") : "—"}, {label: "Updated", html: (r) => fmtDate(r.updatedAt)},
@@ -465,6 +626,18 @@
           if (ok) { closeModal(); renderOperations(); }
         };
       });
+      if (edit) {
+        $("#bl-add").onclick = () => {
+          const m = modal(`<h2>Blacklist a party</h2><p class="sub">Blocks this name for every company. Blacklisted consignors can't post loads; the app enforces it.</p>
+            <label>Party / company name (exactly as in the app)<input id="bl-name" maxlength="120"></label>
+            <label>Reason<input id="bl-reason" maxlength="300" placeholder="Repeated payment default"></label>
+            <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="bl-save">Blacklist</button></div>`);
+          $("#bl-save", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("POST", "/ops/trust", {partyName: $("#bl-name", m).value, reason: $("#bl-reason", m).value}), "Party blacklisted.");
+            if (ok) { closeModal(); renderOperations(); }
+          };
+        };
+      }
     }
   }
 
@@ -680,6 +853,355 @@
     $("#se-link", m).onclick = async (e) => {
       const d = await act(e.target, () => api("POST", `/staff/${encodeURIComponent(r.uid)}/password-link`));
       if (d) showLink(d.setPasswordLink, "New password link");
+    };
+  }
+
+  // ── Live activity ─────────────────────────────────────────────
+  async function renderActivity() {
+    const d = await api("GET", "/ops/activity");
+    const icon = {dispatched: "🚚", in_transit: "🛣", delivered: "✅", lr_posted: "📄"};
+    setPage(`<div class="grid two">
+      <div class="card feed"><div style="padding:14px 16px 6px"><h2>Dispatch & trip events</h2><p class="sub">${num(d.events.length)} most recent</p></div>
+        ${d.events.map((e) => `<div class="feed-item"><div class="fi">${icon[e.status] || "⚡"}</div><div>
+          <div><b>${esc(e.status.replace(/_/g, " ") || "event")}</b> — ${esc(e.vehicleNo)} ${e.route ? "· " + esc(e.route) : ""}${e.freight ? " · " + money(e.freight) : ""}</div>
+          <div class="fm">${esc(e.driverName)} ${e.material ? "· " + esc(e.material) : ""} · ${fmtDate(e.at)}</div></div></div>`).join("") || `<div class="empty">No dispatch events yet.</div>`}</div>
+      <div class="card feed"><div style="padding:14px 16px 6px"><h2>Newest market loads</h2><p class="sub">${num(d.loads.length)} shown</p></div>
+        ${d.loads.map((l) => `<div class="feed-item"><div class="fi">📦</div><div>
+          <div><b>${esc(l.route)}</b> · ${esc(l.material)} · ${money(l.targetPrice)}${l.bids ? ` · ${l.bids} bid${l.bids > 1 ? "s" : ""}` : ""}</div>
+          <div class="fm">${esc(l.postedBy)} · ${esc(l.postedDate)} · ${esc(l.statusName)}</div></div></div>`).join("") || `<div class="empty">No loads posted yet.</div>`}</div>
+      </div><p class="fine">Press Refresh to see new events.</p>`);
+  }
+
+  // ── Trips / Drivers / Vehicles (100 at a time) ────────────────
+  const NET = {
+    trips: {path: "/network/trips", title: "trips", search: (r) => `${r.partyName} ${r.route} ${r.vehicleNo} ${r.driverName} ${r.eWayBillNo} ${r.material} ${r.company}`,
+      filter: () => `<select id="nf"><option value="">All stages</option>${ME.catalog.tripPhases.map((p) => `<option value="${esc(p.key)}">${esc(p.name)}</option>`).join("")}</select>`,
+      keep: (r, f) => f === "" || r.phase === f,
+      cols: () => [
+        {label: "Company", html: (r) => `${esc(r.company)}<div class="fine">${esc(r.date)}</div>`},
+        {label: "Party", key: "partyName"}, {label: "Route", key: "route"}, {label: "Vehicle", html: (r) => `<span class="mono">${esc(r.vehicleNo)}</span>`},
+        {label: "Freight", html: (r) => `<span class="mono">${money(r.freightBilled)}</span>`},
+        {label: "Received", html: (r) => `<span class="mono">${money(r.paymentReceived)}</span>`},
+        {label: "Stage", html: (r) => pill(r.phaseName, r.phase === "completed" ? "ok" : r.phase === "en_route" || r.phase === "dispatched" ? "info" : r.phase ? "warn" : "")}],
+      total: (rows) => `${num(rows.length)} trips · ${money(rows.reduce((a, r) => a + r.freightBilled, 0))} billed`,
+      open: openTrip},
+    drivers: {path: "/network/drivers", title: "drivers", search: (r) => `${r.name} ${r.phone} ${r.dlNum} ${r.company}`,
+      filter: () => `<select id="nf"><option value="">All drivers</option><option value="bl">Blacklisted only</option><option value="low">Trust below 60</option><option value="dl">Licence needs review</option></select>`,
+      keep: (r, f) => !f || (f === "bl" && r.isBlacklisted) || (f === "low" && r.trustPoints < 60) || (f === "dl" && r.dlCheck && r.dlCheck.status !== "verified"),
+      cols: () => [
+        {label: "Driver", html: (r) => `<b>${esc(r.name)}</b>${r.isVerifiedBadge ? " " + pill("✓", "ok") : ""}<div class="fine">${esc(r.company)}</div>`},
+        {label: "Phone", key: "phone"}, {label: "Licence", html: (r) => `<span class="mono">${esc(r.dlNum || "—")}</span>${r.dlCheck ? " " + vPill(r.dlCheck.status) : ""}`},
+        {label: "Salary", html: (r) => `<span class="mono">${money(r.salary)}</span>`},
+        {label: "Trust", html: (r) => `<span class="mono" style="color:var(--${r.trustPoints >= 80 ? "ok" : r.trustPoints >= 60 ? "warn" : "bad"})">${esc(r.trustPoints)}</span>${r.violations ? " " + pill(r.violations + "⚠", "bad") : ""}`},
+        {label: "Status", html: (r) => r.isBlacklisted ? pill("Blacklisted", "bad") : pill("OK", "ok")}],
+      total: (rows) => `${num(rows.length)} drivers · ${num(rows.filter((r) => r.isBlacklisted).length)} blacklisted`,
+      open: openDriver},
+    vehicles: {path: "/network/vehicles", title: "vehicles", search: (r) => `${r.number} ${r.type} ${r.ownerName} ${r.company}`,
+      filter: () => `<select id="nf"><option value="">All vehicles</option><option value="exp">A document expires within 30 days</option><option value="rc">RC check needs review</option></select>`,
+      keep: (r, f) => !f || (f === "exp" && soonest(r) !== null && soonest(r) <= 30) || (f === "rc" && r.rcCheck && r.rcCheck.status !== "verified"),
+      cols: () => [
+        {label: "Vehicle", html: (r) => `<b class="mono">${esc(r.number)}</b>${r.fuelType && r.fuelType !== "Diesel" ? " " + pill(r.fuelType, "ok") : ""}<div class="fine">${esc(r.company)}</div>`},
+        {label: "Type", html: (r) => `${esc(r.type)}<div class="fine">${esc(r.payload)}</div>`},
+        {label: "Insurance", html: (r) => exp(r, "insurance")}, {label: "Fitness", html: (r) => exp(r, "fitness")},
+        {label: "Permit", html: (r) => exp(r, "permit")}, {label: "PUC", html: (r) => exp(r, "puc")},
+        {label: "RC check", html: (r) => r.rcCheck ? vPill(r.rcCheck.status) : `<span class="fine">not checked</span>`}],
+      total: (rows) => `${num(rows.length)} vehicles · ${num(rows.filter((r) => soonest(r) !== null && soonest(r) <= 30).length)} with a document due in 30 days`,
+      open: openVehicle},
+  };
+  const daysTo = (v) => { const t = Date.parse(v); return Number.isNaN(t) ? null : Math.floor((t - Date.now()) / 864e5); };
+  // Prefer the RTO date from Surepass; fall back to the date typed in the app.
+  const bestDate = (r, k) => (r.rto && r.rto[k]) || r.app[k] || "";
+  const soonest = (r) => { const ds = ["insurance", "fitness", "permit", "puc"].map((k) => daysTo(bestDate(r, k))).filter((x) => x !== null); return ds.length ? Math.min(...ds) : null; };
+  function exp(r, k) {
+    const v = bestDate(r, k);
+    if (!v) return `<span class="fine">—</span>`;
+    const d = daysTo(v);
+    const src = r.rto && r.rto[k] ? ` <span class="fine" title="From the RTO via Surepass">RTO</span>` : "";
+    if (d === null) return esc(v);
+    return (d < 0 ? pill("expired " + v, "bad") : d <= 30 ? pill(d + "d left", "warn") : pill(v, "ok")) + src;
+  }
+
+  async function renderNetwork(kind) {
+    const cfg = NET[kind];
+    const uid = decodeURIComponent((location.hash.split("/")[1]) || "");
+    let rows = [];
+    let next = "";
+    setPage(`<div class="toolbar"><input id="nq" placeholder="Search the loaded ${cfg.title}">${cfg.filter()}
+      <input id="nu" placeholder="Only one company (account id)" value="${esc(uid)}" style="min-width:240px"><button class="btn" id="nu-go">Show</button>
+      ${uid ? `<button class="btn" id="nu-clear">All companies</button>` : ""}</div>
+      <div id="nl"><div class="empty">Loading…</div></div>`);
+    const draw = () => {
+      const q = $("#nq").value.trim().toLowerCase();
+      const f = $("#nf").value;
+      const shown = rows.filter((r) => (!q || cfg.search(r).toLowerCase().includes(q)) && cfg.keep(r, f));
+      $("#nl").innerHTML = `<p class="fine">${cfg.total(shown)} (of ${num(rows.length)} loaded)</p>` + table(cfg.cols(), shown, (r) => cfg.open(r, () => renderNetwork(kind))) +
+        (next ? `<div class="more"><button class="btn" id="nmore">Load 100 more</button></div>` : "");
+      if (next) $("#nmore").onclick = (e) => act(e.target, more);
+    };
+    const more = async () => {
+      const qs = new URLSearchParams({uid, after: next});
+      const d = await api("GET", cfg.path + "?" + qs);
+      rows = rows.concat(d.rows);
+      next = d.next;
+      draw();
+    };
+    $("#nq").oninput = draw;
+    $("#nf").onchange = draw;
+    $("#nu-go").onclick = () => { location.hash = kind + "/" + encodeURIComponent($("#nu").value.trim()); };
+    if (uid) $("#nu-clear").onclick = () => { location.hash = kind; };
+    await more();
+  }
+
+  function openTrip(r, reload) {
+    const edit = can("trips.edit");
+    const m = modal(`<h2>Trip · ${esc(r.partyName || r.id)}</h2><p class="sub">${esc(r.company)} · ${esc(r.date)}</p>
+      <dl class="kv"><dt>Route</dt><dd>${esc(r.route || "—")}</dd><dt>Vehicle / driver</dt><dd>${esc(r.vehicleNo || "—")} / ${esc(r.driverName || "—")}</dd>
+      <dt>Material</dt><dd>${esc(r.material || "—")}</dd><dt>E-way bill</dt><dd>${esc(r.eWayBillNo || "—")}</dd>
+      <dt>Freight / received</dt><dd>${money(r.freightBilled)} / ${money(r.paymentReceived)}</dd><dt>Stage</dt><dd>${esc(r.phaseName)}</dd></dl>
+      ${edit ? `<div class="section card"><h2>Correct this trip</h2>
+        <div class="note warn">This changes the company's own records. Only do it on the owner's request. Your reason and the old values go into the audit log.</div>
+        <div class="row"><label>Stage<select id="tr-ph">${ME.catalog.tripPhases.map((p) => `<option value="${esc(p.key)}" ${p.key === r.phase ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+        <label>Vehicle number<input id="tr-veh" value="${esc(r.vehicleNo)}"></label></div>
+        <div class="row"><label>Freight billed ₹<input id="tr-fr" type="number" min="0" value="${esc(r.freightBilled)}"></label>
+        <label>Payment received ₹<input id="tr-rc" type="number" min="0" value="${esc(r.paymentReceived)}"></label></div>
+        <label>Reason (required)<input id="tr-why" maxlength="300" placeholder="e.g. Owner asked: freight was entered twice"></label>
+        <div class="actions"><button class="btn primary" id="tr-save">Save correction</button></div></div>` :
+        `<p class="fine">Only the super admin can correct trip records.</p>`}
+      <div class="actions"><button class="btn" data-close>Close</button></div>`);
+    if (!edit) return;
+    $("#tr-save", m).onclick = async (e) => {
+      const body = {reason: $("#tr-why", m).value.trim()};
+      if ($("#tr-ph", m).value !== r.phase) body.tripPhase = $("#tr-ph", m).value;
+      if ($("#tr-veh", m).value.trim() !== r.vehicleNo) body.vehicleNo = $("#tr-veh", m).value.trim();
+      if (Number($("#tr-fr", m).value) !== r.freightBilled) body.freightBilled = Number($("#tr-fr", m).value);
+      if (Number($("#tr-rc", m).value) !== r.paymentReceived) body.paymentReceived = Number($("#tr-rc", m).value);
+      if (!confirm("Save this correction to the company's trip record?")) return;
+      const ok = await act(e.target, () => api("PUT", `/network/trips/${encodeURIComponent(r.uid)}/${encodeURIComponent(r.id)}`, body), "Trip corrected. The owner's app shows it.");
+      if (ok) { closeModal(); reload(); }
+    };
+  }
+
+  function openDriver(r, reload) {
+    const edit = can("drivers.edit");
+    const m = modal(`<h2>${esc(r.name)}</h2><p class="sub">${esc(r.company)}</p>
+      <dl class="kv"><dt>Phone</dt><dd>${esc(r.phone || "—")}</dd><dt>Licence</dt><dd>${esc(r.dlNum || "—")} ${r.dlCheck ? vPill(r.dlCheck.status) + (r.dlCheck.validUpto ? " valid till " + esc(r.dlCheck.validUpto) : "") : ""}</dd>
+      <dt>Date of birth on file</dt><dd>${r.hasDob ? "Yes" : "No — needed for the licence check"}</dd>
+      <dt>Trust</dt><dd>${esc(r.trustPoints)} points · ${esc(r.violations)} violations</dd>
+      <dt>Status</dt><dd>${r.isBlacklisted ? "Blacklisted — " + esc(r.blacklistReason) : "OK"}</dd></dl>
+      ${edit ? `<div class="section card"><h2>Trust & blacklist</h2>
+        <div class="switch-row"><span>Verified badge</span><label class="switch"><input type="checkbox" id="dv-badge" ${r.isVerifiedBadge ? "checked" : ""}><span></span></label></div>
+        <div class="switch-row"><span><b>Blacklisted</b> (greyed out in trip assignment)</span><label class="switch"><input type="checkbox" id="dv-bl" ${r.isBlacklisted ? "checked" : ""}><span></span></label></div>
+        <div class="row"><label>Reason (shown to the owner)<input id="dv-why" maxlength="300" value="${esc(r.blacklistReason)}"></label>
+        <label>Trust points (0–100)<input id="dv-pts" type="number" min="0" max="100" value="${esc(r.trustPoints)}"></label></div>
+        <div class="actions"><button class="btn primary" id="dv-save">Save</button></div></div>` : ""}
+      <div class="actions">${can("verify.run") ? `<button class="btn" id="dv-check">Check licence with Surepass</button>` : ""}<button class="btn" data-close>Close</button></div>`);
+    if (can("verify.run")) $("#dv-check", m).onclick = () => { closeModal(); runCheck("dl", r.uid, "driver_" + r.id, r.name, reload); };
+    if (!edit) return;
+    $("#dv-save", m).onclick = async (e) => {
+      const ok = await act(e.target, () => api("PUT", `/network/drivers/${encodeURIComponent(r.uid)}/${encodeURIComponent(r.id)}`, {
+        isBlacklisted: $("#dv-bl", m).checked, blacklistReason: $("#dv-why", m).value, isVerifiedBadge: $("#dv-badge", m).checked,
+        trustPoints: Number($("#dv-pts", m).value)}), "Saved. The owner's app updates.");
+      if (ok) { closeModal(); reload(); }
+    };
+  }
+
+  function openVehicle(r, reload) {
+    const row = (k, l) => `<tr><td>${l}</td><td>${esc(r.app[k] || "—")}</td><td>${esc((r.rto && r.rto[k]) || "—")}</td></tr>`;
+    const m = modal(`<h2 class="mono">${esc(r.number)}</h2><p class="sub">${esc(r.company)} · ${esc(r.type)} ${esc(r.payload)}</p>
+      <div class="table-wrap"><table><thead><tr><th>Document</th><th>Date in app</th><th>RTO date (Surepass)</th></tr></thead><tbody>
+      ${row("insurance", "Insurance")}${row("fitness", "Fitness")}${row("permit", "Permit")}${row("puc", "PUC")}</tbody></table></div>
+      ${r.rcCheck ? `<p>${vPill(r.rcCheck.status)} checked ${fmtDate(r.rcCheck.checkedAt)}</p>${r.rcCheck.alerts.length ? `<div class="note warn">${r.rcCheck.alerts.map(esc).join("<br>")}</div>` : ""}` : `<p class="fine">Not checked with Surepass yet.</p>`}
+      <div class="actions">${can("verify.run") ? `<button class="btn" id="vh-check">Check RC with Surepass</button>` : ""}<button class="btn" data-close>Close</button></div>`);
+    if (can("verify.run")) $("#vh-check", m).onclick = () => { closeModal(); runCheck("rc", r.uid, "fleet_" + r.id, r.number, reload); };
+  }
+
+  // ── Payments & revenue ────────────────────────────────────────
+  async function renderPayments() {
+    const d = await api("GET", "/payments");
+    const rev = d.revenue;
+    const edit = can("payments.edit");
+    setPage(`<div class="grid">
+        <div class="card kpi tan"><div class="n">${money(rev.total)}</div><div class="l">Est. monthly revenue</div><div class="s">${num(rev.paying)} paying accounts</div></div>
+        <div class="card kpi blue"><div class="n">${money(d.thisMonth)}</div><div class="l">Received this month</div><div class="s">${num(d.thisMonthCount)} payments</div></div>
+        <div class="card kpi"><div class="n">${money(d.lifetime)}</div><div class="l">Recorded in total</div><div class="s">manual records</div></div></div>
+      <div class="section grid two">
+        <div class="card"><h2>Revenue by plan</h2><p class="sub">${esc(rev.note)}</p>
+          ${table([{label: "Plan", key: "name"}, {label: "Accounts", html: (r) => num(r.accounts)}, {label: "₹/month", html: (r) => money(r.price)},
+            {label: "Total", html: (r) => `<span class="mono">${money(r.accounts * r.price)}</span>`}], rev.tiers)}
+          <h2 style="margin-top:14px">Add-ons sold</h2>
+          ${table([{label: "Add-on", key: "name"}, {label: "Accounts", html: (r) => num(r.accounts)},
+            {label: "Total", html: (r) => `<span class="mono">${money(r.accounts * r.price)}</span>`}], rev.addOnSales)}</div>
+        ${edit ? `<div class="card"><h2>Record a payment</h2><p class="sub">For payments received outside the app (UPI, bank, cash, cheque).</p>
+          <div class="row"><label>Phone number or account id<input id="py-q" placeholder="98765 43210"></label>
+          <label>&nbsp;<button class="btn" id="py-find" type="button">Find account</button></label></div>
+          <p class="fine" id="py-who">No account chosen yet.</p>
+          <div class="row"><label>Amount ₹<input id="py-amt" type="number" min="1"></label>
+          <label>Method<select id="py-m">${ME.catalog.paymentMethods.map((x) => `<option>${esc(x)}</option>`).join("")}</select></label></div>
+          <div class="row"><label>For plan<select id="py-tier"><option value="-1">Other / not a plan</option>${ME.catalog.tiers.map((t, i) => i ? `<option value="${i}">${esc(t)}</option>` : "").join("")}</select></label>
+          <label>Plan valid until<input id="py-exp" type="date"></label></div>
+          <div class="switch-row"><span>Also switch the account to this plan now</span><label class="switch"><input type="checkbox" id="py-apply" checked><span></span></label></div>
+          <div class="row"><label>Reference (UTR / cheque no.)<input id="py-ref" maxlength="60"></label><label>Note<input id="py-note" maxlength="300"></label></div>
+          <div class="actions"><button class="btn primary" id="py-save" disabled>Save payment</button></div></div>` : ""}
+      </div>
+      <div class="section"><h2>Payment records</h2>${table([
+        {label: "Date", html: (r) => fmtDate(r.at)}, {label: "Company", key: "companyName"},
+        {label: "Amount", html: (r) => `<span class="mono">${money(r.amount)}</span>`}, {label: "Plan", html: (r) => pill(r.plan || "—", "tan") + (r.appliedPlan ? " " + pill("applied", "ok") : "")},
+        {label: "Method", key: "method"}, {label: "Reference", key: "reference"}, {label: "Note", key: "note"}, {label: "By", key: "by"}], d.rows)}</div>`);
+    if (!edit) return;
+    let who = null;
+    $("#py-find").onclick = async (e) => {
+      who = await act(e.target, () => api("GET", "/users/lookup/one?q=" + encodeURIComponent($("#py-q").value.trim())));
+      $("#py-who").textContent = who ? `${who.companyName || "(no name)"} — now on ${who.tierName}` : "No account chosen yet.";
+      $("#py-save").disabled = !who;
+    };
+    $("#py-save").onclick = async (e) => {
+      if (!who) return;
+      const ok = await act(e.target, () => api("POST", "/payments", {uid: who.uid, amount: Number($("#py-amt").value), method: $("#py-m").value,
+        tier: Number($("#py-tier").value), applyPlan: $("#py-apply").checked, expiryDate: $("#py-exp").value,
+        reference: $("#py-ref").value, note: $("#py-note").value}), "Payment saved.");
+      if (ok) renderPayments();
+    };
+  }
+
+  // ── Document checks (Surepass) ────────────────────────────────
+  const V_STATUS = {verified: ["Verified", "ok"], attention: ["Check alerts", "warn"], mismatch: ["Name mismatch", "bad"],
+    not_found: ["Not found", "bad"], invalid: ["Bad number", "bad"], needs_info: ["Needs info", "warn"], error: ["Error", "bad"],
+    cap_reached: ["Monthly limit", "warn"], not_connected: ["Not connected", ""], paused: ["Paused", ""]};
+  const vPill = (s) => pill((V_STATUS[s] || [s])[0], (V_STATUS[s] || [])[1] || "");
+
+  // Run one Surepass check on a record and show the result.
+  async function runCheck(type, uid, subjectId, label, after) {
+    const needDob = type === "dl";
+    const m = modal(`<h2>Check ${esc(label)}</h2><p class="sub">This is a paid Surepass call and counts towards the monthly limit.</p>
+      ${needDob ? `<label>Driver's date of birth (only if the app doesn't have it)<input id="rc-dob" type="date"></label>` : ""}
+      ${type === "bank" ? `<label>IFSC (only if missing)<input id="rc-ifsc" maxlength="11"></label>` : ""}
+      <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="rc-go">Check now</button></div><div id="rc-out"></div>`);
+    $("#rc-go", m).onclick = async (e) => {
+      const body = {type, uid, subjectId};
+      if (needDob && $("#rc-dob", m).value) body.dob = $("#rc-dob", m).value;
+      if (type === "bank" && $("#rc-ifsc", m).value) body.ifsc = $("#rc-ifsc", m).value;
+      const r = await act(e.target, () => api("POST", "/verify/run", body));
+      if (!r) return;
+      $("#rc-out", m).innerHTML = `<div class="section">${vPill(r.status)} ${esc(r.message || "")}${(r.alerts || []).length ? `<div class="note warn" style="margin-top:8px">${r.alerts.map(esc).join("<br>")}</div>` : ""}</div>`;
+      if (after) setTimeout(after, 50);
+    };
+  }
+
+  function vSummary(r) {
+    const s = r.summary || {};
+    return Object.entries(s).filter(([, v]) => v !== "" && v !== null && v !== undefined)
+        .map(([k, v]) => `<dt>${esc(k.replace(/([A-Z])/g, " $1").toLowerCase())}</dt><dd>${esc(typeof v === "boolean" ? (v ? "yes" : "no") : v)}</dd>`).join("");
+  }
+
+  async function renderVerify() {
+    const uid = decodeURIComponent((location.hash.split("/")[1]) || "");
+    const [st, view] = [await api("GET", "/verify/status"), (sessionStorage.getItem("v-view") || "review")];
+    const types = ME.catalog.verifyTypes;
+    const pct = st.cap ? Math.min(100, st.used / st.cap * 100) : 100;
+    const setEdit = can("verify.settings");
+    setPage(`<div class="grid">
+        <div class="card kpi ${st.connected ? "" : "warn"}"><div class="n">${st.connected ? "Connected" : "Not connected"}</div><div class="l">Surepass</div><div class="s">${st.mode === "live" ? "LIVE — real, paid checks" : "Sandbox (test) mode"}${st.paused ? " · PAUSED" : ""}</div></div>
+        <div class="card kpi ${pct >= 100 ? "bad" : pct >= 80 ? "warn" : ""}"><div class="n">${num(st.used)} / ${num(st.cap)}</div><div class="l">Checks used this month (${esc(st.month)})</div>
+          <div class="meter ${pct >= 100 ? "bad" : pct >= 80 ? "warn" : ""}"><i style="width:${pct}%"></i></div></div>
+        <div class="card kpi"><div class="n">${Object.values(st.byType).reduce((a, b) => a + b, 0) ? Object.entries(st.byType).map(([k, v]) => `${esc(k.toUpperCase())} ${v}`).join(" · ") : "—"}</div><div class="l">By type</div></div></div>
+      ${st.connected ? "" : `<div class="note warn section">Surepass isn't connected yet. Nothing is checked and nothing is charged. When you have the API key, follow “Connect Surepass” in README_START_HERE.md.</div>`}
+      <div class="section grid two">
+        <div class="card"><h2>Automatic checks</h2><p class="sub">Run by the app's backend when a record is added or its number changes. The same number is never paid for twice within 180 days.</p>
+          ${types.filter((t) => t.auto).map((t) => `<div class="switch-row"><span>${esc(t.name)}</span><label class="switch"><input type="checkbox" data-auto="${esc(t.key)}" ${st.auto[t.key] ? "checked" : ""} ${setEdit ? "" : "disabled"}><span></span></label></div>`).join("")}
+          <p class="fine">Aadhaar needs the holder's OTP, so it's started from the app (driver profile), never automatically.</p>
+          <div class="row"><label>Monthly limit (checks)<input id="vs-cap" type="number" min="0" max="5000" value="${esc(st.cap)}" ${setEdit ? "" : "disabled"}></label>
+          <label>Mode<select id="vs-mode" ${setEdit ? "" : "disabled"}><option value="sandbox" ${st.mode === "sandbox" ? "selected" : ""}>Sandbox (test)</option><option value="live" ${st.mode === "live" ? "selected" : ""}>Live (real checks, paid)</option></select></label></div>
+          <div class="switch-row"><span>Pause all checks</span><label class="switch"><input type="checkbox" id="vs-pause" ${st.paused ? "checked" : ""} ${setEdit ? "" : "disabled"}><span></span></label></div>
+          ${setEdit ? `<div class="actions"><button class="btn primary" id="vs-save">Save settings</button></div>` : ""}</div>
+        ${can("verify.run") ? `<div class="card"><h2>Check a number</h2><p class="sub">One-off lookup, not linked to a record. Paid unless checked in the last 180 days.</p>
+          <div class="row"><label>What<select id="lk-type">${types.filter((t) => t.key !== "aadhaar").map((t) => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join("")}</select></label>
+          <label>Number<input id="lk-num" maxlength="40"></label></div>
+          <div class="row"><label>Date of birth (licence only)<input id="lk-dob" type="date"></label><label>IFSC (bank only)<input id="lk-ifsc" maxlength="11"></label></div>
+          <div class="actions"><button class="btn primary" id="lk-go">Check</button></div><div id="lk-out"></div>
+          ${uid ? `<div class="section"><button class="btn" id="vs-scan">Check this company's unchecked records (up to 10)</button></div>` : ""}</div>` : ""}
+      </div>
+      <div class="section"><div class="tabs">${[["review", "Needs review"], ["all", "All results"]].map(([k, l]) => `<button data-vv="${k}" class="${view === k && !uid ? "on" : ""}">${l}</button>`).join("")}
+        ${uid ? `<button class="on">This company</button>` : ""}</div>
+        <div class="toolbar"><select id="vr-type"><option value="">All types</option>${types.map((t) => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join("")}</select>
+        ${uid ? `<button class="btn" id="vr-all">Show all companies</button>` : ""}</div><div id="vr"><div class="empty">Loading…</div></div></div>`);
+    document.querySelectorAll("[data-vv]").forEach((b) => (b.onclick = () => { sessionStorage.setItem("v-view", b.dataset.vv); location.hash = "verify"; route(); }));
+    if (uid) $("#vr-all").onclick = () => { location.hash = "verify"; };
+    if (setEdit) {
+      $("#vs-save").onclick = async (e) => {
+        const auto = {};
+        document.querySelectorAll("[data-auto]").forEach((i) => (auto[i.dataset.auto] = i.checked));
+        if ($("#vs-mode").value === "live" && st.mode !== "live" && !confirm("Switch to LIVE? Every check is then a real, paid Surepass call.")) return;
+        const ok = await act(e.target, () => api("PUT", "/verify/settings", {auto, monthlyCap: Number($("#vs-cap").value), mode: $("#vs-mode").value, paused: $("#vs-pause").checked}), "Settings saved.");
+        if (ok) renderVerify();
+      };
+    }
+    if (can("verify.run")) {
+      $("#lk-go").onclick = async (e) => {
+        const r = await act(e.target, () => api("POST", "/verify/lookup", {type: $("#lk-type").value, number: $("#lk-num").value, dob: $("#lk-dob").value, ifsc: $("#lk-ifsc").value}));
+        if (r) $("#lk-out").innerHTML = `<div class="section">${r.found ? pill("Found", "ok") : pill("Not found", "bad")} ${esc(r.shown)} ${r.fromCache ? `<span class="fine">(from an earlier check — no charge)</span>` : ""}
+          ${r.found ? `<dl class="kv" style="margin-top:8px">${vSummary(r)}</dl>` : `<p class="fine">${esc(r.message)}</p>`}</div>`;
+      };
+      if (uid) {
+        $("#vs-scan").onclick = async (e) => {
+          if (!confirm("Check this company's records that were never checked? Each one is a paid call (up to 10).")) return;
+          const r = await act(e.target, () => api("POST", "/verify/company/" + encodeURIComponent(uid), {max: 10}));
+          if (r) { toast(`${r.checked.length} checked${r.remaining ? `, ${r.remaining} still waiting` : ""}.`); renderVerify(); }
+        };
+      }
+    }
+    const loadList = async () => {
+      const qs = new URLSearchParams({view: uid ? "all" : view, type: $("#vr-type").value, uid});
+      const rows = await api("GET", "/verify/results?" + qs);
+      $("#vr").innerHTML = table([
+        {label: "Checked", html: (r) => fmtDate(r.checkedAt) + (r.source ? `<div class="fine">${esc(r.source)}</div>` : "")},
+        {label: "Check", key: "typeName"}, {label: "Record", html: (r) => `<b>${esc(r.label)}</b><div class="fine mono">${esc(r.shown)}</div>`},
+        {label: "Result", html: (r) => vPill(r.status) + (r.review ? " " + pill(r.review.decision, r.review.decision === "accepted" ? "ok" : "bad") : "") + (r.lastAttempt ? ` <span class="fine">last try: ${esc(r.lastAttempt.status)}</span>` : "")},
+        {label: "Name check", html: (r) => r.nameCheck ? `${esc(r.nameCheck.expected)} ⇄ ${esc(r.nameCheck.found)}${r.nameCheck.score !== null ? ` <span class="mono">${Math.round(r.nameCheck.score * 100)}%</span>` : ""}` : "—"},
+        {label: "Alerts / message", html: (r) => esc([...(r.alerts || []), r.message].filter(Boolean).join(" · ")) || "—"},
+      ], rows, openResult);
+    };
+    $("#vr-type").onchange = () => loadList().catch((e) => toast(e.message, true));
+    await loadList();
+  }
+
+  function openResult(r) {
+    const run = can("verify.run");
+    const m = modal(`<h2>${esc(r.typeName)} — ${esc(r.label)}</h2><p class="sub">${vPill(r.status)} ${esc(r.shown)} · checked ${fmtDate(r.checkedAt)} (${esc(r.source)})${r.mode ? " · " + esc(r.mode) : ""}${r.fromCache ? " · reused earlier result" : ""}</p>
+      ${r.message ? `<div class="note">${esc(r.message)}</div>` : ""}
+      ${(r.alerts || []).length ? `<div class="note warn section">${r.alerts.map(esc).join("<br>")}</div>` : ""}
+      ${r.nameCheck ? `<dl class="kv section"><dt>Name in the app</dt><dd>${esc(r.nameCheck.expected)}</dd><dt>Name on record</dt><dd>${esc(r.nameCheck.found || "—")}</dd><dt>Match</dt><dd>${r.nameCheck.score === null ? "—" : Math.round(r.nameCheck.score * 100) + "%"}</dd></dl>` : ""}
+      <dl class="kv section">${vSummary(r)}</dl>
+      ${r.review ? `<p class="fine">Reviewed: ${esc(r.review.decision)} by ${esc(r.review.by)} ${fmtDate(r.review.at)}${r.review.note ? " — " + esc(r.review.note) : ""}</p>` : ""}
+      ${run && r.needsReview ? `<label>Note (needed to reject)<input id="rv-note" maxlength="300"></label>` : ""}
+      <div class="actions">
+        ${run && r.type !== "aadhaar" ? `<button class="btn" id="rv-again">Check again (paid)</button>` : ""}
+        ${run && r.uid ? `<button class="btn" id="rv-co">Company</button>` : ""}
+        ${run && r.needsReview ? `<button class="btn danger" id="rv-rej">Reject</button><button class="btn primary" id="rv-acc">Accept</button>` : ""}
+        <button class="btn" data-close>Close</button></div>`);
+    if (!run) return;
+    if (r.type !== "aadhaar") $("#rv-again", m).onclick = () => { closeModal(); runCheck(r.type, r.uid, r.subjectId, r.label, renderVerify); };
+    if (r.uid) $("#rv-co", m).onclick = () => { closeModal(); openCompany(r.uid); };
+    if (r.needsReview) {
+      const decide = (decision) => async (e) => {
+        const ok = await act(e.target, () => api("PUT", `/verify/results/${encodeURIComponent(r.id)}/review`, {decision, note: $("#rv-note", m).value}), "Saved.");
+        if (ok) { closeModal(); renderVerify(); }
+      };
+      $("#rv-acc", m).onclick = decide("accepted");
+      $("#rv-rej", m).onclick = decide("rejected");
+    }
+  }
+
+  // ── System health ─────────────────────────────────────────────
+  async function renderHealth() {
+    setPage(`<div class="note">Reads one record from every part of the database the app uses (about 20 reads). Use it after a deploy or a rules change.</div>
+      <div class="actions" style="justify-content:flex-start"><button class="btn primary" id="hc-go">Run check</button></div><div id="hc"></div>`);
+    $("#hc-go").onclick = async (e) => {
+      const d = await act(e.target, () => api("GET", "/health"));
+      if (!d) return;
+      $("#hc").innerHTML = `<p>${d.ok ? pill("All readable", "ok") : pill("Some areas failed", "bad")} ${pill(d.surepassKey ? "Surepass key present" : "No Surepass key", d.surepassKey ? "ok" : "")} <span class="fine">${fmtDate(d.checkedAt)}</span></p>` +
+        table([{label: "Area", key: "label"}, {label: "Collection", html: (r) => `<span class="mono">${esc(r.name)}</span>`},
+          {label: "Result", html: (r) => r.ok ? pill("OK", "ok") : pill(r.error || "failed", "bad")},
+          {label: "Time", html: (r) => r.ms !== undefined ? r.ms + " ms" : "—"}], d.areas);
     };
   }
 

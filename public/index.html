@@ -5,13 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>RouteMaster Admin · NavGati</title>
+<script src="/js/theme.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..100,400..800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/css/app.css">
 </head>
 <body>
 <!-- Sign-in -->
 <section id="login" class="login hidden">
   <form class="login-card" id="login-form" autocomplete="on">
-    <div class="brand"><span class="logo">N</span><div><b>RouteMaster Admin</b><small>NavGati internal console</small></div></div>
+    <div class="brand"><span class="logo"><i></i><i></i><i></i><i></i></span><div><b>RouteMaster · Master Control</b><small>NAVGATI INTERNAL CONSOLE</small></div></div>
     <label>Email<input id="login-email" type="email" autocomplete="username" required></label>
     <label>Password<input id="login-pass" type="password" autocomplete="current-password" required></label>
     <button class="btn primary full" type="submit">Sign in</button>
@@ -24,7 +27,7 @@
 <!-- Console -->
 <div id="shell" class="shell hidden">
   <aside class="side">
-    <div class="brand"><span class="logo">N</span><div><b>RouteMaster</b><small>Admin console</small></div></div>
+    <div class="brand"><span class="logo"><i></i><i></i><i></i><i></i></span><div><b>RouteMaster ERP</b><small>MASTER CONTROL · v3</small></div></div>
     <nav id="nav"></nav>
     <div class="me">
       <div id="me-name"></div>
@@ -36,6 +39,9 @@
     <header class="top">
       <button class="menu" id="menu" aria-label="Menu">☰</button>
       <h1 id="page-title">Overview</h1>
+      <span class="stamp" id="stamp"></span>
+      <button class="icon-btn" id="refresh" title="Load the latest data (pages only update when you press this)"><b>⟳</b> Refresh</button>
+      <button class="icon-btn" id="theme" title="Switch light / dark">Light mode</button>
       <span class="env">liquid-logistics · asia-south1</span>
     </header>
     <div id="page" class="page"></div>

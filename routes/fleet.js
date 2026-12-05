@@ -18,8 +18,8 @@ r.get("/", allow("fleet.view"), async (req, res) => {
   ]);
   res.json({
     vehicleStatus: status.docs.map((d) => ({id: d.id, ...pick(d.data(),
-        ["vehicleNo", "status", "location", "driverName", "eta"]),
-    updatedAt: iso(d.get("updatedAt"))})),
+        ["vehicleNo", "status", "route", "driverName", "isLoaded"]),
+    updatedAt: iso(d.get("lastUpdated") || d.get("updatedAt"))})),
     liveSharing: live.docs.map((d) => ({id: d.id, vehicleNo: d.get("vehicleNo") || "",
       route: d.get("route") || "", speed: d.get("speed") || 0,
       updatedAt: iso(d.get("updatedAt"))})),

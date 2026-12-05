@@ -64,10 +64,11 @@ class DocRef {
   async delete() { store.delete(this.path); }
 }
 class Query {
-  constructor(base, group = false, filters = [], order = null, lim = null, last = false) {
-    Object.assign(this, {base, group, filters, order, lim, last});
+  constructor(base, group = false, filters = [], order = null, lim = null, last = false, after = null) {
+    Object.assign(this, {base, group, filters, order, lim, last, after});
   }
-  _clone(p) { return Object.assign(new Query(this.base, this.group, [...this.filters], this.order, this.lim, this.last), p); }
+  _clone(p) { return Object.assign(new Query(this.base, this.group, [...this.filters], this.order, this.lim, this.last, this.after), p); }
+  startAfter(snap) { return this._clone({after: snap.ref.path}); }
   where(f, op, v) { return this._clone({filters: [...this.filters, [f, op, v]]}); }
   orderBy(f, dir = "asc") { return this._clone({order: [f, dir]}); }
   limit(n) { return this._clone({lim: n, last: false}); }
@@ -86,6 +87,7 @@ class Query {
         const x = getPath(s._d, f);
         if (op === "==") return cmp(x, v) === 0 && x !== undefined;
         if (op === "in") return v.some((y) => cmp(x, y) === 0);
+        if (op === "array-contains") return Array.isArray(x) && x.includes(v);
         if (x === undefined) return false;
         if (op === ">=") return cmp(x, v) >= 0;
         if (op === ">") return cmp(x, v) > 0;
@@ -94,6 +96,8 @@ class Query {
         throw new Error("op " + op);
       });
     }
+    docs.sort((a, b) => (a.ref.path < b.ref.path ? -1 : a.ref.path > b.ref.path ? 1 : 0));
+    if (this.after) docs = docs.filter((d) => d.ref.path > this.after);
     if (this.order) {
       const [f, dir] = this.order;
       docs = docs.filter((s) => getPath(s._d, f) !== undefined);
@@ -120,10 +124,21 @@ class CollRef extends Query {
 const db = {
   collection: (n) => new CollRef(n),
   collectionGroup: (n) => new Query(n, true),
+  doc: (p) => new DocRef(p),
+  getAll: async (...refs) => Promise.all(refs.map((r) => r.get())),
   settings() {},
   batch() {
     const ops = [];
-    return {set: (r, d, o) => ops.push(() => r.set(d, o)), commit: async () => { for (const f of ops) await f(); }};
+    return {set: (r, d, o) => ops.push(() => r.set(d, o)), update: (r, d) => ops.push(() => r.update(d)),
+      delete: (r) => ops.push(() => r.delete()), commit: async () => { for (const f of ops) await f(); }};
+  },
+  async runTransaction(fn) {
+    const ops = [];
+    const tx = {get: (r) => r.get(), set: (r, d, o) => ops.push(() => r.set(d, o)),
+      update: (r, d) => ops.push(() => r.update(d)), delete: (r) => ops.push(() => r.delete())};
+    const out = await fn(tx);
+    for (const f of ops) await f();
+    return out;
   },
 };
 const users = new Map(); // uid -> {uid,email}
@@ -138,6 +153,8 @@ const admin = {
     generatePasswordResetLink: async (email) => "https://example.test/reset?e=" + email,
     deleteUser: async (uid) => { users.delete(uid); },
     revokeRefreshTokens: async () => {},
+    listUsers: async () => ({users: [...users.values()].map((u) => ({uid: u.uid, email: u.email,
+      metadata: {creationTime: new Date(Date.now() - 864e5).toUTCString()}})), pageToken: undefined}),
   }),
   messaging: () => ({send: async (m) => { sent.push(m); return "msg-" + sent.length; }}),
 };

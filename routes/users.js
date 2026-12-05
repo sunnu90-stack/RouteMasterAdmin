@@ -7,7 +7,8 @@ const {audit} = require("../lib/audit");
 const {can} = require("../lib/roles");
 const {profileView} = require("../lib/mask");
 const {str, int, oneOf, iso, bad, notFound} = require("../lib/http");
-const {FEATURE_KEYS, TIERS} = require("../lib/catalog");
+const {FEATURE_KEYS, TIERS, USER_ROLES, ADD_ON_IDS, monthlyValue} =
+  require("../lib/catalog");
 
 const r = express.Router();
 const SAFE_UID = /^[A-Za-z0-9_-]{6,128}$/;
@@ -25,42 +26,98 @@ async function countOf(q) {
   }
 }
 
-// List (up to 1,000 newest-first) with simple search and filters.
+// Find accounts cheaply: a search runs a few exact/prefix queries instead
+// of reading every account. No search = the 100 most recently updated.
+function phoneVariants(q) {
+  const d = q.replace(/\D/g, "");
+  if (d.length < 10) return [];
+  const ten = d.slice(-10);
+  return [...new Set([q, ten, "+91" + ten, "+91 " + ten, "91" + ten, "0" + ten])];
+}
+
+async function findUsers(q) {
+  const users = db.collection("users");
+  const found = new Map();
+  const add = (snap) => snap.docs.forEach((d) => found.set(d.id, d));
+  const jobs = [];
+  if (/^[A-Za-z0-9_-]{20,128}$/.test(q)) {
+    jobs.push(users.doc(q).get().then((d) => d.exists && found.set(d.id, d)));
+  }
+  const phones = phoneVariants(q);
+  if (phones.length) jobs.push(users.where("phone", "in", phones.slice(0, 10)).limit(20).get().then(add));
+  const up = q.toUpperCase().replace(/\s/g, "");
+  if (/^\d{2}[A-Z]{5}\d{4}/.test(up)) jobs.push(users.where("gstin", "==", up).limit(20).get().then(add));
+  if (q.includes("@")) jobs.push(users.where("email", "==", q.toLowerCase()).limit(20).get().then(add));
+  if (!phones.length && q.length >= 2) {
+    const forms = [...new Set([q, q.charAt(0).toUpperCase() + q.slice(1), q.toUpperCase(),
+      q.replace(/\b\w/g, (c) => c.toUpperCase())])];
+    for (const f of forms) {
+      jobs.push(users.where("companyName", ">=", f).where("companyName", "<", f + "\uf8ff")
+          .limit(30).get().then(add));
+    }
+  }
+  await Promise.all(jobs);
+  return [...found.values()];
+}
+
 r.get("/", allow("users.view"), async (req, res) => {
-  const q = str(req.query.q, 80).toLowerCase();
+  const q = str(req.query.q, 80).trim();
   const tier = req.query.tier === undefined || req.query.tier === "" ?
     null : int(req.query.tier, {min: 0, max: 3});
+  const status = oneOf(req.query.status, ["active", "suspended", ""], "");
   const showPii = can(req.staff.role, "users.pii");
-  const [usersSnap, controlSnap] = await Promise.all([
-    db.collection("users").limit(1000).get(),
-    db.collection("accountControl").get(),
-  ]);
-  const control = {};
-  controlSnap.forEach((d) => (control[d.id] = d.data()));
-  let rows = usersSnap.docs.map((d) => {
+  let docs;
+  let onHold = null;
+  if (q) {
+    docs = await findUsers(q);
+  } else if (status === "suspended") {
+    onHold = await db.collection("accountControl").where("status", "==", "suspended").limit(200).get();
+    const refs = onHold.docs.map((d) => db.collection("users").doc(d.id));
+    docs = refs.length ? (await db.getAll(...refs)).filter((d) => d.exists) : [];
+  } else if (tier !== null) {
+    docs = (await db.collection("users").where("subscription.tier", "==", tier).limit(200).get()).docs;
+  } else {
+    docs = (await db.collection("users").orderBy("updatedAt", "desc").limit(100).get()).docs;
+  }
+  const refs = docs.map((d) => db.collection("accountControl").doc(d.id));
+  const ctl = refs.length ? await db.getAll(...refs) : [];
+  let rows = docs.map((d, i) => {
     const u = d.data();
     const sub = u.subscription || {};
-    const c = control[d.id] || {};
+    const c = ctl[i] && ctl[i].exists ? ctl[i].data() : {};
     return {
       uid: d.id,
       ...profileView(u, showPii),
+      role: USER_ROLES[u.role] || "",
       tier: Number.isInteger(sub.tier) ? sub.tier : 0,
       tierName: TIERS[sub.tier] || TIERS[0],
+      addOns: Array.isArray(sub.addOns) ? sub.addOns : [],
+      monthly: monthlyValue(sub),
       expiryDate: sub.expiryDate || "",
       status: c.status || "active",
       featuresOff: Object.entries(c.features || {})
           .filter(([, v]) => v === false).map(([k]) => k),
       updatedAt: iso(u.updatedAt),
-      _search: [u.companyName, u.phone, u.email, u.gstin, d.id]
-          .join(" ").toLowerCase(),
     };
   });
-  if (q) rows = rows.filter((x) => x._search.includes(q));
   if (tier !== null) rows = rows.filter((x) => x.tier === tier);
-  if (req.query.status) rows = rows.filter((x) => x.status === req.query.status);
+  if (status) rows = rows.filter((x) => x.status === status);
   rows.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-  rows.forEach((x) => delete x._search);
-  res.json({total: rows.length, rows: rows.slice(0, 500)});
+  res.json({total: rows.length, rows, limited: !q && !status && tier === null});
+});
+
+// Phone / id → account (for quick plan changes and manual payments).
+r.get("/lookup/one", allow("users.view"), async (req, res) => {
+  const q = str(req.query.q, 80).trim();
+  if (!q) throw bad("Enter a phone number or account id.");
+  const docs = (await findUsers(q)).filter((d) =>
+    d.id === q || phoneVariants(q).includes(String(d.get("phone") || "")));
+  if (!docs.length) throw notFound("No account with that phone number or id.");
+  if (docs.length > 1) throw bad("More than one account matches. Use the account id.");
+  const d = docs[0];
+  const sub = d.get("subscription") || {};
+  res.json({uid: d.id, companyName: d.get("companyName") || "", tier: sub.tier || 0,
+    tierName: TIERS[sub.tier] || TIERS[0]});
 });
 
 r.get("/:uid", allow("users.view"), async (req, res) => {
@@ -95,8 +152,12 @@ r.get("/:uid", allow("users.view"), async (req, res) => {
   res.json({
     uid,
     profile: profileView(u.data(), showPii),
+    role: USER_ROLES[u.get("role")] || "",
     subscription: {tier: sub.tier || 0, tierName: TIERS[sub.tier] || TIERS[0],
-      expiryDate: sub.expiryDate || "", tripsUsedThisMonth: sub.tripsUsedThisMonth || 0},
+      expiryDate: sub.expiryDate || "", tripsUsedThisMonth: sub.tripsUsedThisMonth || 0,
+      addOns: Array.isArray(sub.addOns) ? sub.addOns : [],
+      extraUsers: sub.extraUsers || 0, extraVehicleBlocks: sub.extraVehicleBlocks || 0,
+      monthly: monthlyValue(sub)},
     control: {status: ctl.status || "active", reason: ctl.reason || "",
       features: ctl.features || {}, updatedAt: iso(ctl.updatedAt),
       updatedBy: ctl.updatedBy || ""},
@@ -111,17 +172,26 @@ r.get("/:uid", allow("users.view"), async (req, res) => {
 // switches plan instantly.
 r.put("/:uid/plan", allow("users.edit"), async (req, res) => {
   const uid = checkUid(req.params.uid);
-  const tier = int(req.body && req.body.tier, {min: 0, max: 3, def: -1});
+  const b = req.body || {};
+  const tier = int(b.tier, {min: 0, max: 3, def: -1});
   if (tier < 0) throw bad("Choose a plan.");
-  const expiryDate = str(req.body && req.body.expiryDate, 10);
+  const expiryDate = str(b.expiryDate, 10);
   if (expiryDate && !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
     throw bad("Expiry date must look like 2027-03-31.");
   }
   const ref = db.collection("users").doc(uid);
-  if (!(await ref.get()).exists) throw notFound("Account not found.");
-  await ref.set({subscription: {tier, expiryDate},
-    updatedAt: FieldValue.serverTimestamp()}, {merge: true});
-  await audit(req, "user_plan_changed", {uid, tier: TIERS[tier], expiryDate});
+  const snap = await ref.get();
+  if (!snap.exists) throw notFound("Account not found.");
+  const sub = {tier, expiryDate};
+  if (Array.isArray(b.addOns)) sub.addOns = [...new Set(b.addOns.filter((x) => ADD_ON_IDS.includes(x)))];
+  if (b.extraUsers !== undefined) sub.extraUsers = int(b.extraUsers, {min: 0, max: 500, def: 0});
+  if (b.extraVehicleBlocks !== undefined) {
+    sub.extraVehicleBlocks = int(b.extraVehicleBlocks, {min: 0, max: 500, def: 0});
+  }
+  await ref.set({subscription: sub, updatedAt: FieldValue.serverTimestamp()}, {merge: true});
+  await audit(req, "user_plan_changed", {uid, tier: TIERS[tier], expiryDate,
+    addOns: sub.addOns, extraUsers: sub.extraUsers, extraVehicleBlocks: sub.extraVehicleBlocks,
+    before: {tier: (snap.get("subscription") || {}).tier ?? 0}});
   res.json({ok: true});
 });
 

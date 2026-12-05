@@ -88,6 +88,42 @@ const REPORTS = {
           source: d.get("source") || "app", by: d.get("byEmail") || d.get("byUid") || "",
           details: JSON.stringify(d.get("details") || {})})),
   },
+  payments: {
+    title: "Payments recorded", perm: "payments.view",
+    columns: [["at", "Date", 22], ["companyName", "Company", 28], ["uid", "Account id", 30],
+      ["amount", "Amount ₹"], ["planName", "Plan"], ["method", "Method"],
+      ["reference", "Reference"], ["note", "Note", 30], ["byEmail", "Recorded by", 26]],
+    rows: async () => (await db.collection("adminPayments").limit(5000).get()).docs
+        .map((d) => isoAll({...d.data()})),
+  },
+  verifications: {
+    title: "Surepass verification results", perm: "verify.view",
+    columns: [["checkedAt", "Checked", 22], ["typeName", "Check"], ["label", "Record", 26],
+      ["uid", "Account id", 30], ["shown", "Number"], ["status", "Result"],
+      ["alerts", "Alerts", 40], ["review", "Review", 30], ["source", "How"]],
+    rows: async () => (await db.collection("verifications").limit(5000).get()).docs
+        .map((d) => {
+          const x = d.data();
+          return {checkedAt: iso(x.checkedAt), typeName: x.typeName, label: x.label, uid: x.uid,
+            shown: x.shown, status: x.status, alerts: (x.alerts || []).join("; "),
+            review: x.review ? `${x.review.decision} by ${x.review.by}: ${x.review.note || ""}` : "",
+            source: x.source};
+        }),
+  },
+  trips: {
+    title: "Trips (all companies, up to 5,000)", perm: "network.view",
+    columns: [["uid", "Account id", 30], ["date", "Date"], ["partyName", "Party", 24],
+      ["route", "Route", 30], ["vehicleNo", "Vehicle"], ["freightBilled", "Freight ₹"],
+      ["paymentReceived", "Received ₹"], ["tripPhase", "Stage"]],
+    rows: async () => (await db.collectionGroup("ledgers").limit(5000).get()).docs
+        .filter((d) => d.ref.path.startsWith("users/"))
+        .map((d) => {
+          const x = d.data();
+          return {uid: d.ref.path.split("/")[1], date: x.date || "", partyName: x.partyName || "",
+            route: x.route || "", vehicleNo: x.vehicleNo || "", freightBilled: x.freightBilled || 0,
+            paymentReceived: x.paymentReceived || 0, tripPhase: x.tripPhase || ""};
+        }),
+  },
 };
 
 function isoAll(x) {
