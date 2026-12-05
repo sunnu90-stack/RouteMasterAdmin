@@ -1,0 +1,26 @@
+{
+  "name": "routemaster-admin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RouteMaster Admin (NavGati) \u2014 internal dashboard API for Cloud Run + web console on Firebase Hosting",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check": "node --check server.js && node scripts/check-syntax.js",
+    "create-superadmin": "node scripts/create-superadmin.js",
+    "test": "node test/smoke.test.js"
+  },
+  "dependencies": {
+    "compression": "^1.8.2",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "firebase-admin": "^14.5.1",
+    "helmet": "^8.3.0",
+    "morgan": "^1.12.1"
+  }
+}

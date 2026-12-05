@@ -1,0 +1,144 @@
+// In-memory stand-in for Firestore/Auth/FCM so the API can be tested
+// without touching the real project. Used only by test/smoke.test.js.
+class Timestamp {
+  constructor(ms) { this.ms = ms; }
+  static fromMillis(ms) { return new Timestamp(ms); }
+  static fromDate(d) { return new Timestamp(d.getTime()); }
+  static now() { return new Timestamp(Date.now()); }
+  toMillis() { return this.ms; }
+  toDate() { return new Date(this.ms); }
+}
+const SERVER_TS = {__ts: true};
+const FieldValue = {serverTimestamp: () => SERVER_TS};
+const store = new Map(); // path -> data
+let autoId = 0;
+
+function resolve(v) {
+  if (v === SERVER_TS) return Timestamp.now();
+  if (v && typeof v === "object" && !(v instanceof Timestamp) && !Array.isArray(v)) {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = resolve(x);
+    return o;
+  }
+  return v;
+}
+function deepMerge(a, b) {
+  const o = {...a};
+  for (const [k, v] of Object.entries(b)) {
+    o[k] = v && typeof v === "object" && !(v instanceof Timestamp) && !Array.isArray(v) &&
+      o[k] && typeof o[k] === "object" ? deepMerge(o[k], v) : v;
+  }
+  return o;
+}
+function getPath(obj, path) {
+  return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+}
+function cmp(a, b) {
+  const x = a instanceof Timestamp ? a.ms : a;
+  const y = b instanceof Timestamp ? b.ms : b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+class DocSnap {
+  constructor(ref, data) { this.ref = ref; this.id = ref.id; this._d = data; this.exists = data !== undefined; }
+  data() { return this._d === undefined ? undefined : {...this._d}; }
+  get(p) { return this._d === undefined ? undefined : getPath(this._d, p); }
+}
+class DocRef {
+  constructor(path) { this.path = path; this.id = path.split("/").pop(); }
+  get parent() {
+    const parts = this.path.split("/");
+    const coll = new CollRef(parts.slice(0, -1).join("/"));
+    return coll;
+  }
+  collection(n) { return new CollRef(this.path + "/" + n); }
+  async get() { return new DocSnap(this, store.get(this.path)); }
+  async set(d, opt = {}) {
+    const cur = store.get(this.path);
+    store.set(this.path, opt.merge && cur ? deepMerge(cur, resolve(d)) : resolve(d));
+  }
+  async update(d) {
+    if (!store.has(this.path)) throw new Error("NOT_FOUND " + this.path);
+    store.set(this.path, deepMerge(store.get(this.path), resolve(d)));
+  }
+  async delete() { store.delete(this.path); }
+}
+class Query {
+  constructor(base, group = false, filters = [], order = null, lim = null, last = false) {
+    Object.assign(this, {base, group, filters, order, lim, last});
+  }
+  _clone(p) { return Object.assign(new Query(this.base, this.group, [...this.filters], this.order, this.lim, this.last), p); }
+  where(f, op, v) { return this._clone({filters: [...this.filters, [f, op, v]]}); }
+  orderBy(f, dir = "asc") { return this._clone({order: [f, dir]}); }
+  limit(n) { return this._clone({lim: n, last: false}); }
+  limitToLast(n) { return this._clone({lim: n, last: true}); }
+  select() { return this; }
+  _docs() {
+    let docs = [];
+    for (const [p, d] of store) {
+      const parts = p.split("/");
+      const ok = this.group ? parts.length % 2 === 0 && parts[parts.length - 2] === this.base :
+        parts.slice(0, -1).join("/") === this.base;
+      if (ok) docs.push(new DocSnap(new DocRef(p), d));
+    }
+    for (const [f, op, v] of this.filters) {
+      docs = docs.filter((s) => {
+        const x = getPath(s._d, f);
+        if (op === "==") return cmp(x, v) === 0 && x !== undefined;
+        if (op === "in") return v.some((y) => cmp(x, y) === 0);
+        if (x === undefined) return false;
+        if (op === ">=") return cmp(x, v) >= 0;
+        if (op === ">") return cmp(x, v) > 0;
+        if (op === "<") return cmp(x, v) < 0;
+        if (op === "<=") return cmp(x, v) <= 0;
+        throw new Error("op " + op);
+      });
+    }
+    if (this.order) {
+      const [f, dir] = this.order;
+      docs = docs.filter((s) => getPath(s._d, f) !== undefined);
+      docs.sort((a, b) => cmp(getPath(a._d, f), getPath(b._d, f)) * (dir === "desc" ? -1 : 1));
+    }
+    if (this.lim !== null) docs = this.last ? docs.slice(-this.lim) : docs.slice(0, this.lim);
+    return docs;
+  }
+  async get() {
+    const docs = this._docs();
+    return {docs, size: docs.length, empty: !docs.length, forEach: (fn) => docs.forEach(fn)};
+  }
+  count() { return {get: async () => ({data: () => ({count: this._docs().length})})}; }
+}
+class CollRef extends Query {
+  constructor(path) { super(path); this.path = path; this.id = path.split("/").pop(); }
+  get parent() {
+    const parts = this.path.split("/");
+    return parts.length > 1 ? new DocRef(parts.slice(0, -1).join("/")) : null;
+  }
+  doc(id) { return new DocRef(this.path + "/" + (id || "auto" + (++autoId))); }
+  async add(d) { const r = this.doc(); await r.set(d); return r; }
+}
+const db = {
+  collection: (n) => new CollRef(n),
+  collectionGroup: (n) => new Query(n, true),
+  settings() {},
+  batch() {
+    const ops = [];
+    return {set: (r, d, o) => ops.push(() => r.set(d, o)), commit: async () => { for (const f of ops) await f(); }};
+  },
+};
+const users = new Map(); // uid -> {uid,email}
+const sent = [];
+const admin = {
+  auth: () => ({
+    verifyIdToken: async (t) => { if (!t.startsWith("tok-")) throw new Error("bad"); return {uid: t.slice(4), email: (users.get(t.slice(4)) || {}).email}; },
+    getUser: async (uid) => { const u = users.get(uid); if (!u) { const e = new Error("nf"); e.code = "auth/user-not-found"; throw e; }
+      return {...u, metadata: {creationTime: "2026-01-01", lastSignInTime: "2026-12-01"}, providerData: [{providerId: "phone"}], disabled: false}; },
+    getUserByEmail: async (email) => { for (const u of users.values()) if (u.email === email) return u; const e = new Error("nf"); e.code = "auth/user-not-found"; throw e; },
+    createUser: async ({email}) => { const u = {uid: "u" + (++autoId), email}; users.set(u.uid, u); return u; },
+    generatePasswordResetLink: async (email) => "https://example.test/reset?e=" + email,
+    deleteUser: async (uid) => { users.delete(uid); },
+    revokeRefreshTokens: async () => {},
+  }),
+  messaging: () => ({send: async (m) => { sent.push(m); return "msg-" + sent.length; }}),
+};
+module.exports = {admin, db, FieldValue, Timestamp, _store: store, _users: users, _sent: sent};
