@@ -8,7 +8,7 @@ This is the separate dashboard repo, used only by NavGati developers, project ma
 | **Web console** (plain HTML/JS, no build step) | **Firebase Hosting**, site `navgati-admin`. Hosting forwards `/api/**` to Cloud Run | `public/` |
 | **Data** | The app's own Firestore (`liquid-logistics`, Mumbai) | — |
 
-Staff sign in with **email + password**. Every action is checked against the staff member's role and written to `auditLog`. The console is dark green by default; the **Light mode** button in the top bar switches.
+Staff sign in with **email + password**, then a **6-digit code emailed** to that address (every sign-in; you're signed out after **6 hours**). Every action is checked against the staff member's role and written to `auditLog`. The console is dark green by default; the **Light mode** button in the top bar switches.
 
 ---
 
@@ -26,10 +26,20 @@ Staff sign in with **email + password**. Every action is checked against the sta
 | **Trips / Drivers / Vehicles** | Every company's records, 100 at a time. Trip corrections (super admin only, reason required). Driver blacklist, badge, trust points. Vehicle document expiry from the app and from the RTO (Surepass) |
 | **Live tracking** | Vehicles sharing live, tracker alerts, vehicle status |
 | **Document checks** | Surepass results, items needing review, re-checks, one-off lookups, monthly limit, automatic-check switches |
+| **Payments → Requests / Expiring / Codes / Settings** | Approve or reject plan requests sent from the app (the app can no longer change its own plan), plans ending in 30 days, promo / free-trial codes, referral rewards, your UPI details, Razorpay placeholder (off) |
+| **Trust & safety** | Duplicate / fraud alerts (same GSTIN, phone, vehicle or licence on several accounts; load bursts), loads from new posters waiting for approval |
+| **App insights** | App version per company, feature usage, active users per day, app error reports, companies inactive for 30 days |
+| **Loaded / in transit** | Every vehicle on a trip right now, by stage (Dispatched, Loaded, En route, Unloaded), time in stage, past-ETA flag, loading / unloading photos |
+| **Trip stages** (app) | Owner moves a trip Created → Dispatched → Loaded → En route → Unloaded → Delivered from the trip screen; the driver can mark Loaded / En route / Unloaded (with photo) from the driver home screen. Switch: **App control → Trip stages** |
+| **Tracking & GPS hub** | Live vehicles, all trackers, one company's GPS hub data (geofences, fuel, health alerts, driver scores, daily reports) |
+| **Company pop-up** | App version, notes & follow-ups, team members (remove a staff login), GPS hub data |
+| **Broadcasts** | Designer (background, text and accent colours, icon, bold / italic / underline) with a live preview of the collapsed banner, the expanded card / pop-up and the phone tray; promo pictures (JPG/PNG/WebP up to 1 MB, GIF up to 3 MB); "When tapped, open" (a load, load board, plans, codes, trips, documents, drivers, GPS hub, KredX, profile, inbox or a web page with a "leaving NavGati" notice); launch pop-ups for promos (times a day + last day); audience by plan, state, city or tick-box company list; **send now or schedule** (future only, up to 180 days); list with filters, Edit (new time / send now / cancel) and Stop pop-up |
+| **Reports** | Consolidated Excel (all sheets in one file) on demand. The slide deck is designed later |
 | **DPDP compliance, Audit log, AI usage, Reports, System health, Staff & roles** | As named |
 
 ## Cost guardrails (so the MITRA ₹60k bill can't happen here)
-- **No database server (Cloud SQL) and no scheduler** in this repo.
+- **No database server (Cloud SQL) and no scheduler** in this repo. The app's backend already has **two daily jobs** (`dailyRetentionCleanup` 2:30 AM and `dailyExceptionReport`); v4 adds renewal reminders *inside* the first one, so no new job.
+- Reports are made **only when you press the button** (no Monday auto-report).
 - Cloud Run: **minimum 0** (shuts down when idle), **maximum 2** copies.
 - **Nothing reloads by itself.** A page loads when you open it or press **Refresh**.
 - Lists load **100 at a time**; counts use cheap `count()` queries.
@@ -106,9 +116,17 @@ gcloud secrets add-iam-policy-binding SUREPASS_TOKEN --member="serviceAccount:ro
 ```
 (If it says the secret already exists, that's fine. Carry on.)
 
+Create the **email-code slots** the same way (filled in later, see "Sign-in codes by email"):
+```
+"NOT_SET" | gcloud secrets create GMAIL_USER --data-file=-
+"NOT_SET" | gcloud secrets create GMAIL_APP_PASSWORD --data-file=-
+gcloud secrets add-iam-policy-binding GMAIL_USER --member="serviceAccount:routemaster-admin@liquid-logistics.iam.gserviceaccount.com" --role="roles/secretmanager.secretAccessor"
+gcloud secrets add-iam-policy-binding GMAIL_APP_PASSWORD --member="serviceAccount:routemaster-admin@liquid-logistics.iam.gserviceaccount.com" --role="roles/secretmanager.secretAccessor"
+```
+
 ### Step 4: Deploy the API to Cloud Run
 ```
-gcloud run deploy routemaster-admin-api --source . --region asia-south1 --service-account routemaster-admin@liquid-logistics.iam.gserviceaccount.com --allow-unauthenticated --min-instances 0 --max-instances 2 --memory 512Mi --set-env-vars GOOGLE_CLOUD_PROJECT=liquid-logistics --set-secrets SUREPASS_TOKEN=SUREPASS_TOKEN:latest
+gcloud run deploy routemaster-admin-api --source . --region asia-south1 --service-account routemaster-admin@liquid-logistics.iam.gserviceaccount.com --allow-unauthenticated --min-instances 0 --max-instances 2 --memory 512Mi --set-env-vars GOOGLE_CLOUD_PROJECT=liquid-logistics --set-secrets SUREPASS_TOKEN=SUREPASS_TOKEN:latest,GMAIL_USER=GMAIL_USER:latest,GMAIL_APP_PASSWORD=GMAIL_APP_PASSWORD:latest
 ```
 - If it asks to create an **Artifact Registry** repository, type **Y**.
 - It ends with a **Service URL**. Open `<that URL>/healthz`: it should show `{"ok":true}`.
@@ -156,7 +174,7 @@ Until then the **Document checks** page shows "Not connected" and nothing is cha
 2. Re-run the **Step 4** command (the console server picks up the key).
 3. In the **app** folder, redeploy the functions that use the key:
 ```
-firebase deploy --only functions:autoVerifyVehicle,functions:autoVerifyDriver,functions:autoVerifyProfile,functions:autoVerifyParty,functions:verifyAadhaarStart,functions:verifyAadhaarSubmit,functions:verifyLookup --project liquid-logistics
+firebase deploy --only functions:autoVerifyVehicle,functions:autoVerifyDriver,functions:autoVerifyProfile,functions:autoVerifyParty,functions:verifyAadhaarStart,functions:verifyAadhaarSubmit --project liquid-logistics
 ```
 4. Console → **Document checks**: it should say **Connected · Sandbox (test) mode**. Try **Check a number** with a test vehicle number.
 5. When test results look right, switch **Mode → Live** (super admin only) and save.
@@ -171,6 +189,31 @@ The Surepass web addresses used are listed in `lib/surepass.js` (`path:` lines).
 - Anything odd goes to **Document checks → Needs review**: name mismatch, expired insurance or fitness, cancelled GST, missing date of birth, a number not found, the monthly limit reached. Everything else needs no one.
 
 ---
+
+## Sign-in codes by email (Gmail app password)
+Until this is set, the console lets staff in **without** the code and shows a red warning bar.
+1. Use a Gmail account for NavGati (for example a new `navgati.alerts@gmail.com`). Turn on **2-Step Verification** for it (myaccount.google.com → Security).
+2. Same page → search **App passwords** → name it `RouteMaster console` → **Create**. Google shows a 16-letter password once.
+3. In **your own terminal** (never in chat or GitHub), type them inside the quotes:
+```
+"navgati.alerts@gmail.com" | gcloud secrets versions add GMAIL_USER --data-file=-
+"the16letterpassword" | gcloud secrets versions add GMAIL_APP_PASSWORD --data-file=-
+```
+4. Re-run the **Step 4** command. Sign out and back in: a code should arrive by email (check Spam the first time).
+
+Codes last 10 minutes, 5 wrong tries lock that code, and at most 6 codes an hour can be sent.
+
+## Scheduled broadcasts (one-time setup)
+A scheduled broadcast waits in `scheduledBroadcasts` (phones can't see it). One Google Cloud Tasks timer per broadcast calls the console back at the chosen minute; nothing repeats. Setup is done by `v4_scripts\07_broadcasts_update.bat`:
+1. Turn on the Cloud Tasks API and create the queue `navgati-broadcasts` (asia-south1, 3 tries).
+2. Let the console's account create / delete timers (`roles/cloudtasks.enqueuer`, `roles/cloudtasks.taskDeleter`) and sign them as itself (`roles/iam.serviceAccountUser` on itself).
+3. Let the console's account store promo pictures (`roles/storage.objectAdmin` on `gs://liquid-logistics.firebasestorage.app`).
+Cost: Cloud Tasks' first 1 million operations a month are free.
+
+## Plans, codes and Razorpay
+- The app now **sends a plan request**; the company pays by UPI to the ID you set in **Payments → Settings**; you approve it in **Payments → Requests** (method, amount, reference). The plan switches on and the company gets a notification.
+- Every night the existing clean-up job sends **7-day and 1-day renewal reminders** and moves **ended plans to Free**.
+- **Razorpay** is a placeholder and stays **off**. When you're ready, the secret key goes into Secret Manager (never into the console or the app).
 
 ## Changing the console later
 - **Changed only files in `public/`** (the screens) → `firebase deploy --only hosting:admin --project liquid-logistics`

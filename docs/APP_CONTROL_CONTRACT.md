@@ -70,3 +70,53 @@ These must be the same in **both** repos: `lib/catalog.js` here, and `RemoteCont
 
 `subjectId` is `fleet_{vehicleId}`, `driver_{driverId}`, `profile` or `party_{partyTrustId}`.
 New app field: `users/{uid}/drivers/{id}.dob` (yyyy-mm-dd), needed for the licence check.
+
+## Added in v4 (console ↔ app links)
+
+New feature keys: `driverMode` (driver logins' screens) and `gpsHub` (GPS & Operations hub, opened from Profile).
+
+| Collection / field | Written by | Read by |
+|---|---|---|
+| `users/{uid}.subscription` | **NavGati only** (console, Cloud Functions). The app may change only `tripsUsedThisMonth` (rules v9) | app (copies the whole plan), console |
+| `upgradeRequests` | callable `requestUpgrade` (price worked out on the server) | the company (own), console approves |
+| `appConfig/payments` | console (UPI ID, payee, instructions, Razorpay placeholder off) | app |
+| `appConfig/moderation` | console (new-poster approval, loads per hour) | Cloud Functions |
+| `promoCodes`, `promoRedemptions`, `promoSettings/referral`, `referralCodes`, `referrals` | console + callables `redeemCode`, `myReferralCode` | console |
+| `grievances`, `dataRequests` | callables `submitGrievance`, `logDataRequest`; account deletion logs a completed `deletion` | console |
+| `fraudAlerts` | Cloud Functions (profile, vehicle and driver saves; load bursts) | console |
+| `marketLoads.moderation` (`pending`/`approved`/`rejected`), `posterStats` | Cloud Function `onMarketLoadWritten`, console | app hides `pending` loads from everyone but the poster |
+| `marketLoads.isVerifiedPoster` | Cloud Function: true only if Surepass verified the poster's GSTIN | app |
+| `users/{uid}/drivers/{id}.isVerifiedBadge` | Cloud Function: licence **and** Aadhaar verified | app, `driverReputation` |
+| `users/{uid}.fcmTokens`, `users/{uid}.appInfo` | app (token on sign-in; version once a day) | console (targeted pushes, App insights) |
+| `usageDaily/{day}_{uid}`, `appErrors/{day}_{hash}` | app | console (App insights) |
+| `renewalNotices` | nightly clean-up job (7-day / 1-day reminders, ended plans → Free) | — |
+| `companyNotes`, `targetedBroadcasts`, `staffCodes`, `staffSessions` | console only | console |
+
+The in-app admin screen is retired: `admins` no longer gives any rights (`isAdmin()` is false in rules v9) and `verifyLookup` was removed.
+
+## Added in v4.1 (trip stages, route calculator switch)
+
+New feature keys: `dispatch` (trip stages Created → Dispatched → Loaded → En route → Unloaded → Delivered, on the trip screen and the driver home screen) and `routeCalc` (automatic route / distance / toll calculation in the trip form).
+
+| Collection / field | Written by | Read by |
+|---|---|---|
+| `users/{uid}/ledgers/{id}.tripPhase` | app (owner), callable `driverTripStage` (driver: Loaded / En route / Unloaded only), console (super admin, with reason) | app, console |
+| `users/{uid}/ledgers/{id}.phaseTimes` `{stage: ISO time}` | same as above | console "Loaded / in transit", trip timing report |
+| `users/{uid}/ledgers/{id}.isInTransit` | true from Dispatched until Delivered | console count, in-transit list |
+| `users/{uid}/tripPhotos/{tripId}_{stage}` `{b64, by, at}` | app (owner), `driverTripStage` (driver) | app, console (viewing is audited) |
+| `loadingDocPath` / `unloadingLrPath` = `cloud:tripPhotos/...` | when a photo was taken | app, console |
+
+Callables: `driverTrips` (driver's active trips from their owner, matched by the driver's phone in the owner's driver list) and `driverTripStage`. Indexes: collection-group `drivers.phone10` and `ledgers.isInTransit`.
+
+## Added in v4.2 (designed broadcasts, scheduling, pop-ups, tap routing)
+
+| Collection / field | Written by | Read by |
+|---|---|---|
+| `broadcasts/{id}` + `design`, `media`, `action` | console (send now / timer) | app banner, inbox |
+| `users/{uid}/notifications/{id}` + `design`, `media`, `action`, `broadcastId` | console (chosen audiences) | app banner, inbox |
+| `scheduledBroadcasts/{id}` `{msg, spec, status, version, sendAtMs, taskName}` | console only | console |
+| `appPopups/{id}` `{active, audience all/paid/uids, perDay, startAtMs, endAtMs, design, media, action}` | console only | app at launch (signed-in read) |
+| `users/{uid}/popups/{id}` | console (chosen audiences) | app at launch |
+| Storage `promos/*` | console (JPG/PNG/WebP ≤ 1 MB, GIF ≤ 3 MB) | app, phone tray (download-token link) |
+
+`design` = `{bg, fg, accent: "#RRGGBB", icon, tb, ti, tu, bb, bi, bu}` (title / body bold, italic, underline). `action` = `{kind, label, loadId?, url?}`; kinds: loadBoard, load, plans, codes, khata, documents, drivers, gpsHub, kredx, profile, inbox, url. Push data carries `action`, `loadId`, `url`, `broadcastId`. Notifications NavGati sends itself open by type (plan / upgrade / referral → plans, trip_stage → Khata, load_rejected → Post load). Web links show a "You are leaving NavGati" notice before opening.

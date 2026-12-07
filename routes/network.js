@@ -7,8 +7,9 @@ const {allow} = require("../lib/auth");
 const {audit} = require("../lib/audit");
 const {can} = require("../lib/roles");
 const {last4} = require("../lib/mask");
-const {TRIP_PHASES, TRIP_PHASE_KEYS} = require("../lib/catalog");
+const {TRIP_PHASES, TRIP_PHASE_KEYS, ACTIVE_PHASES} = require("../lib/catalog");
 const {str, int, iso, bad, notFound} = require("../lib/http");
+const {syncReputation} = require("../lib/reputation");
 
 const r = express.Router();
 const SAFE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -51,6 +52,14 @@ async function names(docs) {
 }
 
 const phaseName = (k) => (TRIP_PHASES.find((p) => p.key === (k || "")) || {name: k}).name;
+// Older trips have no stage but may be "in transit": treat them as Dispatched.
+const stageOf = (x) => x.tripPhase || (x.isInTransit ? "dispatched" : "");
+const hasPhoto = (v) => typeof v === "string" && v.startsWith("cloud:");
+function times(x) {
+  const t = x.phaseTimes && typeof x.phaseTimes === "object" ? {...x.phaseTimes} : {};
+  if (!t.dispatched && typeof x.dispatchedAt === "string" && x.dispatchedAt) t.dispatched = x.dispatchedAt;
+  return t;
+}
 
 // ── Trips ──
 r.get("/trips", allow("network.view"), async (req, res) => {
@@ -66,10 +75,51 @@ r.get("/trips", allow("network.view"), async (req, res) => {
       vehicleNo: x.vehicleNo || "", driverName: x.driverName || "",
       material: x.materialName || "", eWayBillNo: x.eWayBillNo || "",
       freightBilled: Number(x.freightBilled) || 0, paymentReceived: Number(x.paymentReceived) || 0,
-      phase: x.tripPhase || (x.isInTransit ? "en_route" : ""),
-      phaseName: phaseName(x.tripPhase || (x.isInTransit ? "en_route" : "")),
+      phase: stageOf(x), phaseName: phaseName(stageOf(x)), phaseTimes: times(x),
+      loadPhoto: hasPhoto(x.loadingDocPath), unloadPhoto: hasPhoto(x.unloadingLrPath),
     };
   })});
+});
+
+// ── Loaded / in transit: every vehicle on a trip right now ──
+r.get("/intransit", allow("network.view"), async (req, res) => {
+  const uid = str(req.query.uid, 128);
+  if (uid && !SAFE.test(uid)) throw bad("Invalid account id.");
+  const base = uid ? db.collection("users").doc(uid).collection("ledgers") : db.collectionGroup("ledgers");
+  const snap = await base.where("isInTransit", "==", true).limit(1000).get();
+  const docs = snap.docs.filter((d) => d.ref.path.startsWith("users/"));
+  const owners = await names(docs);
+  const now = Date.now();
+  const rows = docs.map((d) => {
+    const x = d.data();
+    const o = d.ref.path.split("/")[1];
+    const phase = stageOf(x);
+    const t = times(x);
+    const since = t[phase] || "";
+    const sinceMs = Date.parse(since);
+    const etaMs = Date.parse(x.estimatedArrival || "");
+    return {id: d.id, uid: o, company: owners[o] || "", vehicleNo: x.vehicleNo || "", driverName: x.driverName || "",
+      route: x.route || [x.loadingPoint, x.unloadingPoint].filter(Boolean).join(" → "),
+      partyName: x.partyName || "", material: x.materialName || "", phase, phaseName: phaseName(phase),
+      phaseTimes: t, since, hoursInStage: Number.isNaN(sinceMs) ? null : Math.round((now - sinceMs) / 36e5 * 10) / 10,
+      eta: x.estimatedArrival || "", overdue: !Number.isNaN(etaMs) && etaMs < now,
+      loadPhoto: hasPhoto(x.loadingDocPath), unloadPhoto: hasPhoto(x.unloadingLrPath),
+      byDriver: x.lastStageBy === "driver"};
+  }).sort((a, b) => (b.overdue - a.overdue) || ((b.hoursInStage || 0) - (a.hoursInStage || 0)));
+  const byStage = Object.fromEntries(ACTIVE_PHASES.map((k) => [k, rows.filter((x) => x.phase === k).length]));
+  res.json({rows, byStage, overdue: rows.filter((x) => x.overdue).length, capped: snap.size >= 1000});
+});
+
+// A loading / unloading photo taken in the app (owner or driver).
+r.get("/trips/:uid/:id/photo/:stage", allow("network.view"), async (req, res) => {
+  const {uid, id, stage} = req.params;
+  if (!SAFE.test(uid) || !SAFE.test(id) || !["loading_docs_uploaded", "unloading_docs_uploaded"].includes(stage)) {
+    throw bad("Unknown photo.");
+  }
+  const s = await db.collection("users").doc(uid).collection("tripPhotos").doc(`${id}_${stage}`).get();
+  if (!s.exists || !s.get("b64")) throw notFound("No photo for this stage.");
+  await audit(req, "trip_photo_viewed", {uid, tripId: id, stage});
+  res.json({b64: s.get("b64"), by: s.get("by") || "", driverName: s.get("driverName") || "", at: iso(s.get("at"))});
 });
 
 // Super admin only, with a written reason; before/after go to the audit log.
@@ -87,7 +137,8 @@ r.put("/trips/:uid/:id", allow("trips.edit"), async (req, res) => {
   if (b.tripPhase !== undefined) {
     if (!TRIP_PHASE_KEYS.includes(b.tripPhase)) throw bad("Unknown trip stage.");
     change.tripPhase = b.tripPhase;
-    change.isInTransit = b.tripPhase === "en_route";
+    change.isInTransit = ACTIVE_PHASES.includes(b.tripPhase);
+    if (b.tripPhase) change[`phaseTimes.${b.tripPhase}`] = new Date().toISOString();
   }
   for (const k of ["freightBilled", "paymentReceived"]) {
     if (b[k] !== undefined) {
@@ -97,7 +148,7 @@ r.put("/trips/:uid/:id", allow("trips.edit"), async (req, res) => {
     }
   }
   if (b.vehicleNo !== undefined) change.vehicleNo = str(b.vehicleNo, 20).toUpperCase();
-  const keys = Object.keys(change).filter((k) => k !== "isInTransit" && before[k] !== change[k]);
+  const keys = Object.keys(change).filter((k) => k !== "isInTransit" && !k.startsWith("phaseTimes.") && before[k] !== change[k]);
   if (!keys.length) throw bad("Nothing changed.");
   await ref.update({...change, adminEdit: {by: req.staff.email, reason, atMs: Date.now()}});
   await audit(req, "trip_edited", {uid, tripId: id, reason,
@@ -147,6 +198,8 @@ r.put("/drivers/:uid/:id", allow("drivers.edit"), async (req, res) => {
   if (b.trustPoints !== undefined) change.trustPoints = int(b.trustPoints, {min: 0, max: 100, def: 100});
   if (!Object.keys(change).length) throw bad("Nothing changed.");
   await ref.update({...change, updatedAt: FieldValue.serverTimestamp()});
+  // Keep the shared reputation other companies see in step.
+  await syncReputation({...snap.data(), ...change});
   await audit(req, "driver_updated", {uid, driverId: id, ...change});
   res.json({ok: true});
 });

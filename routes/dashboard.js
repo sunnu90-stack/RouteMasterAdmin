@@ -2,6 +2,7 @@
 const express = require("express");
 const {admin, db, Timestamp} = require("../lib/firebase");
 const {revenue} = require("./payments");
+const {plusDays} = require("../lib/dates");
 const {allow} = require("../lib/auth");
 const {iso} = require("../lib/http");
 
@@ -70,7 +71,8 @@ r.get("/", allow("reports.view"), async (_req, res) => {
     count(db.collection("users").where("subscription.tier", "==", t))));
   const [users, onHold, openLoads, pendingComplaints, kredxSubmitted,
     kredxReview, trips, vehicles, drivers, broadcasts30, openIncidents,
-    openRequests, openGrievances, aiToday, liveSharing, verifyReview] = await Promise.all([
+    openRequests, openGrievances, aiToday, liveSharing, verifyReview,
+    upgradesPending, fraudOpen, loadsHeld, inTransit] = await Promise.all([
     count(db.collection("users")),
     count(db.collection("accountControl").where("status", "==", "suspended")),
     count(db.collection("marketLoads").where("status", "==", 0)),
@@ -87,7 +89,13 @@ r.get("/", allow("reports.view"), async (_req, res) => {
     count(db.collection("aiUsage").where("day", "==", today)),
     count(db.collection("live_locations").where("sharing", "==", true)),
     count(db.collection("verifications").where("needsReview", "==", true)),
+    count(db.collection("upgradeRequests").where("status", "==", "pending")),
+    count(db.collection("fraudAlerts").where("status", "==", "open")),
+    count(db.collection("marketLoads").where("moderation", "==", "pending")),
+    count(db.collectionGroup("ledgers").where("isInTransit", "==", true)),
   ]);
+  const followUps = (await db.collection("companyNotes").where("done", "==", false).limit(500).get()
+      .catch(() => ({docs: []}))).docs.filter((d) => d.get("followUp") && d.get("followUp") <= plusDays(0)).length;
   const [rev, signup] = await Promise.all([revenue().catch(() => null),
     signups().catch(() => null)]);
   res.json({
@@ -95,6 +103,7 @@ r.get("/", allow("reports.view"), async (_req, res) => {
     kredxPending: (kredxSubmitted || 0) + (kredxReview || 0),
     trips, vehicles, drivers, broadcasts30, openIncidents, openRequests,
     openGrievances, aiUsersToday: aiToday, liveSharing, verifyReview,
+    upgradesPending, fraudOpen, loadsHeld, followUps, inTransit,
     paid: tiers.slice(1).reduce((a, b) => a + (b || 0), 0),
     revenue: rev, signups: signup,
     lastRetention: await lastRetentionRun(),

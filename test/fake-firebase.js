@@ -9,18 +9,37 @@ class Timestamp {
   toDate() { return new Date(this.ms); }
 }
 const SERVER_TS = {__ts: true};
-const FieldValue = {serverTimestamp: () => SERVER_TS};
+const FieldValue = {serverTimestamp: () => SERVER_TS,
+  increment: (n) => ({__inc: n}), arrayRemove: (...v) => ({__rm: v}), arrayUnion: (...v) => ({__add: v})};
 const store = new Map(); // path -> data
+const fakeAuthTimes = {};
 let autoId = 0;
 
-function resolve(v) {
+// cur = the value already stored (for increment / array changes).
+function resolve(v, cur) {
   if (v === SERVER_TS) return Timestamp.now();
+  if (v && v.__inc !== undefined) return (Number(cur) || 0) + v.__inc;
+  if (v && v.__rm) return (Array.isArray(cur) ? cur : []).filter((x) => !v.__rm.includes(x));
+  if (v && v.__add) return [...new Set([...(Array.isArray(cur) ? cur : []), ...v.__add])];
   if (v && typeof v === "object" && !(v instanceof Timestamp) && !Array.isArray(v)) {
     const o = {};
-    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = resolve(x);
+    for (const [k, x] of Object.entries(v)) {
+      if (x !== undefined) o[k] = resolve(x, cur && typeof cur === "object" ? cur[k] : undefined);
+    }
     return o;
   }
   return v;
+}
+// Dotted keys ("subscription.tier") in update() become nested objects.
+function undot(d) {
+  const o = {};
+  for (const [k, v] of Object.entries(d)) {
+    const parts = k.split(".");
+    let t = o;
+    parts.slice(0, -1).forEach((p) => (t = t[p] = t[p] && typeof t[p] === "object" ? t[p] : {}));
+    t[parts[parts.length - 1]] = v;
+  }
+  return o;
 }
 function deepMerge(a, b) {
   const o = {...a};
@@ -55,11 +74,12 @@ class DocRef {
   async get() { return new DocSnap(this, store.get(this.path)); }
   async set(d, opt = {}) {
     const cur = store.get(this.path);
-    store.set(this.path, opt.merge && cur ? deepMerge(cur, resolve(d)) : resolve(d));
+    store.set(this.path, opt.merge && cur ? deepMerge(cur, resolve(d, cur)) : resolve(d, opt.merge ? cur : undefined));
   }
   async update(d) {
     if (!store.has(this.path)) throw new Error("NOT_FOUND " + this.path);
-    store.set(this.path, deepMerge(store.get(this.path), resolve(d)));
+    const cur = store.get(this.path);
+    store.set(this.path, deepMerge(cur, resolve(undot(d), cur)));
   }
   async delete() { store.delete(this.path); }
 }
@@ -145,7 +165,14 @@ const users = new Map(); // uid -> {uid,email}
 const sent = [];
 const admin = {
   auth: () => ({
-    verifyIdToken: async (t) => { if (!t.startsWith("tok-")) throw new Error("bad"); return {uid: t.slice(4), email: (users.get(t.slice(4)) || {}).email}; },
+    // "tok-<uid>" = signed in 1 minute ago; "old-<uid>" = signed in 7 hours ago.
+    verifyIdToken: async (t) => {
+      const m = t.match(/^(tok|old)-(.+)$/);
+      if (!m) throw new Error("bad");
+      // A real token keeps the same sign-in time until the next sign-in.
+      fakeAuthTimes[t] = fakeAuthTimes[t] || Math.floor(Date.now() / 1000) - (m[1] === "old" ? 7 * 3600 : 60);
+      return {uid: m[2], email: (users.get(m[2]) || {}).email, auth_time: fakeAuthTimes[t]};
+    },
     getUser: async (uid) => { const u = users.get(uid); if (!u) { const e = new Error("nf"); e.code = "auth/user-not-found"; throw e; }
       return {...u, metadata: {creationTime: "2026-01-01", lastSignInTime: "2026-12-01"}, providerData: [{providerId: "phone"}], disabled: false}; },
     getUserByEmail: async (email) => { for (const u of users.values()) if (u.email === email) return u; const e = new Error("nf"); e.code = "auth/user-not-found"; throw e; },
@@ -153,9 +180,17 @@ const admin = {
     generatePasswordResetLink: async (email) => "https://example.test/reset?e=" + email,
     deleteUser: async (uid) => { users.delete(uid); },
     revokeRefreshTokens: async () => {},
+    setCustomUserClaims: async (uid, c) => { const u = users.get(uid); if (u) u.claims = c; },
     listUsers: async () => ({users: [...users.values()].map((u) => ({uid: u.uid, email: u.email,
       metadata: {creationTime: new Date(Date.now() - 864e5).toUTCString()}})), pageToken: undefined}),
   }),
-  messaging: () => ({send: async (m) => { sent.push(m); return "msg-" + sent.length; }}),
+  messaging: () => ({send: async (m) => { sent.push(m); return "msg-" + sent.length; },
+    sendEachForMulticast: async (m) => {
+      sent.push(m);
+      const responses = m.tokens.map((t) => (t.startsWith("dead") ?
+        {success: false, error: {code: "messaging/registration-token-not-registered"}} : {success: true}));
+      return {successCount: responses.filter((x) => x.success).length,
+        failureCount: responses.filter((x) => !x.success).length, responses};
+    }}),
 };
 module.exports = {admin, db, FieldValue, Timestamp, _store: store, _users: users, _sent: sent};

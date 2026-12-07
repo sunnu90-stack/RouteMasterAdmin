@@ -51,6 +51,15 @@
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.relogin) {
+      await firebase.auth().signOut();
+      showLogin(data.error);
+      throw new Error(data.error);
+    }
+    if (res.status === 401 && data.needCode) {
+      showCodeStep();
+      throw new Error(data.error);
+    }
     if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
     return data;
   }
@@ -127,18 +136,21 @@
     {id: "broadcasts", title: "Broadcasts", perm: "broadcast.view", render: renderBroadcasts},
     {group: "Business"},
     {id: "companies", title: "Companies & plans", perm: "users.view", render: renderCompanies},
-    {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments},
+    {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments, badge: "pay"},
     {id: "operations", title: "Operations", perm: "ops.view", render: renderOperations, badge: "ops"},
     {group: "Network"},
+    {id: "intransit", title: "Loaded / in transit", perm: "network.view", render: renderInTransit},
     {id: "trips", title: "Trips", perm: "network.view", render: () => renderNetwork("trips")},
     {id: "drivers", title: "Drivers", perm: "network.view", render: () => renderNetwork("drivers")},
     {id: "vehicles", title: "Vehicles", perm: "network.view", render: () => renderNetwork("vehicles")},
-    {id: "fleet", title: "Live tracking", perm: "fleet.view", render: renderFleet},
+    {id: "fleet", title: "Tracking & GPS hub", perm: "fleet.view", render: renderFleet},
     {group: "Governance"},
     {id: "verify", title: "Document checks", perm: "verify.view", render: renderVerify, badge: "verify"},
+    {id: "safety", title: "Trust & safety", perm: "safety.view", render: renderSafety, badge: "safety"},
     {id: "compliance", title: "DPDP compliance", perm: "compliance.view", render: renderCompliance},
     {id: "audit", title: "Audit log", perm: "audit.view", render: renderAudit},
     {group: "Platform"},
+    {id: "insights", title: "App insights", perm: "insights.view", render: renderInsights},
     {id: "ai", title: "AI usage", perm: "ai.view", render: renderAi},
     {id: "reports", title: "Reports & exports", perm: "reports.view", render: renderReports},
     {id: "health", title: "System health", perm: "health.view", render: renderHealth},
@@ -201,6 +213,8 @@
     const retOk = ret && (Date.now() - new Date(ret.at).getTime()) < 36 * 3600e3;
     BADGES.ops = (d.pendingComplaints || 0) + (d.kredxPending || 0) || "";
     BADGES.verify = d.verifyReview || "";
+    BADGES.pay = d.upgradesPending || "";
+    BADGES.safety = (d.fraudOpen || 0) + (d.loadsHeld || 0) || "";
     buildNav();
     document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.id === "overview"));
     const su = d.signups;
@@ -217,16 +231,22 @@
         ${k(d.vehicles, "Vehicles")}
         ${k(d.drivers, "Drivers")}
         ${k(d.liveSharing, "Vehicles sharing live", "blue")}
+        ${k(d.inTransit, "Vehicles loaded / in transit", "blue")}
       </div>
       <div class="section"><h2>Needs attention</h2><div class="grid">
         ${k(d.pendingComplaints, "Complaints to review", d.pendingComplaints ? "bad" : "")}
         ${k(d.kredxPending, "KredX to decide", d.kredxPending ? "warn" : "")}
         ${k(d.verifyReview, "Document checks to review", d.verifyReview ? "warn" : "")}
+        ${k(d.upgradesPending, "Upgrade requests to approve", d.upgradesPending ? "warn" : "")}
+        ${k(d.loadsHeld, "Loads waiting for approval", d.loadsHeld ? "warn" : "")}
+        ${k(d.fraudOpen, "Fraud / duplicate alerts", d.fraudOpen ? "bad" : "")}
+        ${k(d.followUps, "Follow-ups due today", d.followUps ? "warn" : "")}
         ${k(d.onHold, "Accounts on hold")}
         ${k(d.openIncidents, "Open incidents", d.openIncidents ? "bad" : "")}
         ${k(d.openRequests, "Open data requests", d.openRequests ? "warn" : "")}
         ${k(d.openGrievances, "Open grievances", d.openGrievances ? "warn" : "")}
       </div></div>
+      <div id="ov-fu"></div>
       <div class="section grid two">
         <div class="card"><h2>Sign-ups — last 14 days</h2><p class="sub">${su ? num(su.days.reduce((a, b) => a + b.count, 0)) + " new · " + num(su.total) + " logins in total" : "Not available"}</p>
           ${su ? `<div class="bars" style="margin-bottom:22px">${su.days.map((x) => `<div style="height:${Math.max(3, x.count / max * 100)}%" title="${esc(x.day)}: ${x.count}">${x.count ? `<em>${x.count}</em>` : ""}<span>${esc(x.day.slice(8))}</span></div>`).join("")}</div>` : ""}</div>
@@ -245,6 +265,11 @@
             `<p>${pill("No run recorded yet", "warn")}</p>`}</div>
       </div>
       <p class="fine">“—” means the number couldn't be read. Press Refresh for the latest numbers.</p>`);
+    if (d.followUps) {
+      const due = await api("GET", "/notes").catch(() => []);
+      $("#ov-fu").innerHTML = `<div class="section"><h2>Follow-ups due</h2>${table([{label: "Due", key: "followUp"},
+        {label: "Company", key: "companyName"}, {label: "Note", key: "text"}, {label: "By", key: "by"}], due, (r) => openCompany(r.uid))}</div>`;
+    }
   }
 
   // ── App control ───────────────────────────────────────────────
@@ -318,36 +343,288 @@
   }
 
   // ── Broadcasts ────────────────────────────────────────────────
+  // ── Broadcasts: designer, tick-box audience, tap target, pop-ups,
+  //    send now / schedule, filtered list with edit ──────────────
+  const BC = {meta: null, companies: null, picked: new Set(), media: null};
+  const ICON = (name, size = 20) => `<span class="msi" style="font-size:${size}px">${esc(name)}</span>`;
+  const txtStyle = (b, i, u) => `font-weight:${b ? 800 : 500};font-style:${i ? "italic" : "normal"};text-decoration:${u ? "underline" : "none"}`;
+  const pad = (n) => String(n).padStart(2, "0");
+  const localInput = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  const todayLocal = () => localInput(Date.now()).slice(0, 10);
+  const statusPill = (s) => pill({sent: "Sent", scheduled: "Scheduled", sending: "Sending", cancelled: "Cancelled", failed: "Failed"}[s] || s,
+    {sent: "ok", scheduled: "info", sending: "info", cancelled: "", failed: "bad"}[s] || "");
+  const typePill = (t) => pill(t || "info", {warning: "bad", promo: "tan", update: "info"}[t] || "");
+  const actionName = (a) => !a || !a.kind ? "Nothing" : ((BC.meta && BC.meta.actions.find((x) => x.key === a.kind)) || {name: a.kind}).name;
+
+  // The two looks the phone shows: collapsed (banner / inbox row) and
+  // expanded (opened card / launch pop-up).
+  function bcPreviewHtml(m) {
+    const d = m.design;
+    const host = m.action && m.action.kind === "url" ? (() => { try { return new URL(m.action.url).hostname; } catch (e) { return ""; } })() : "";
+    const collapsed = `<div class="bcp-c" style="background:${d.bg};color:${d.fg}">
+        <span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 18)}</span>
+        <div class="bcp-tx"><div style="${txtStyle(d.tb, d.ti, d.tu)}">${esc(m.title || "Title")}</div>
+        <div class="bcp-one" style="${txtStyle(d.bb, d.bi, d.bu)}">${esc(m.body || "Message")}</div></div>
+        ${m.media ? `<img class="bcp-thumb" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
+    const expanded = `<div class="bcp-e" style="background:${d.bg};color:${d.fg}">
+        ${m.media ? `<img class="bcp-img" alt="" src="${esc(m.media.url)}">` : ""}
+        <div class="bcp-eh"><span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 20)}</span>
+        <div style="${txtStyle(d.tb, d.ti, d.tu)};font-size:16px">${esc(m.title || "Title")}</div></div>
+        <div style="${txtStyle(d.bb, d.bi, d.bu)};white-space:pre-wrap;margin-top:6px">${esc(m.body || "Message")}</div>
+        <div class="bcp-btns">${m.popup ? `<span class="bcp-btn ghost" style="color:${d.fg}">Close</span>` : ""}
+        ${m.action && m.action.kind ? `<span class="bcp-btn" style="background:${d.accent}">${esc(m.action.label || "Open")}</span>` : ""}</div>
+        ${host ? `<div class="fine" style="color:${d.fg};opacity:.7;margin-top:6px">Opens ${esc(host)} after the user confirms leaving NavGati</div>` : ""}</div>`;
+    const tray = `<div class="bcp-tray"><b>NavGati</b> · now<div><b>${esc(m.title || "Title")}</b></div><div>${esc(m.body || "Message")}</div>
+        ${m.media ? `<img class="bcp-trayimg" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
+    return `<h3 class="bcp-h">Collapsed · in-app banner & inbox row</h3>${collapsed}
+      <h3 class="bcp-h">Expanded · opened card${m.popup ? " & launch pop-up" : ""}</h3>${expanded}
+      <h3 class="bcp-h">Phone notification tray (plain) · expanded</h3>${tray}
+      <p class="fine">The phone's own tray shows plain text and the picture; the design shows inside the app. Android shows a small thumbnail until the user pulls the notification down. Wide pictures (about 2:1, e.g. 1024×512) look best there.</p>
+      <p class="fine">Tap opens: <b>${esc(actionName(m.action))}</b>${m.action && m.action.loadLabel ? " · " + esc(m.action.loadLabel) : ""}${m.popup ? ` · Launch pop-up ${esc(m.popup.perDay)}× a day${m.popup.endDate ? " until " + esc(m.popup.endDate) : " until stopped"}` : ""}</p>`;
+  }
+
   async function renderBroadcasts() {
-    const list = await api("GET", "/broadcasts");
     const send = can("broadcast.send");
+    const [list, meta] = await Promise.all([api("GET", "/broadcasts"), BC.meta ? BC.meta : api("GET", "/broadcasts/meta")]);
+    BC.meta = meta;
+    BC.media = null;
+    BC.picked = new Set();
+    const toggles = (p) => ["b", "i", "u"].map((k) => `<button type="button" class="btn small fmt" data-f="${p}${k}" title="${{b: "Bold", i: "Italic", u: "Underline"}[k]}"><span style="${k === "b" ? "font-weight:800" : k === "i" ? "font-style:italic" : "text-decoration:underline"}">${k.toUpperCase()}</span></button>`).join("");
     setPage(`
-      ${send ? `<div class="card"><h2>New broadcast</h2><p class="sub">Goes as a push notification to every NavGati phone and appears in the in-app inbox.</p>
-        <label>Title (max 65)<input id="bc-title" maxlength="65"></label>
-        <label>Message (max 240)<textarea id="bc-body" maxlength="240"></textarea></label>
-        <div class="row"><label>Audience<select id="bc-aud">${ME.catalog.audiences.map((a) => `<option value="${esc(a.key)}">${esc(a.name)}</option>`).join("")}</select></label>
-        <label>Type<select id="bc-type">${ME.catalog.broadcastTypes.map((t) => `<option value="${esc(t)}">${esc(t.charAt(0).toUpperCase() + t.slice(1))}</option>`).join("")}</select></label></div>
-        <div class="actions"><button class="btn primary" id="bc-send">Send broadcast</button></div></div>` : ""}
-      <div class="section"><h2>Recent broadcasts</h2>
-      ${table([
-        {label: "Sent", html: (r) => fmtDate(r.sentAt)},
-        {label: "Title", key: "title"}, {label: "Message", key: "body"},
-        {label: "Audience", html: (r) => pill(r.target === "paid_tier" ? "Paid only" : "Everyone", "info")},
-        {label: "Type", html: (r) => pill(r.type || "info", {warning: "bad", promo: "tan", update: "info"}[r.type] || "")},
-        {label: "By", key: "sentByEmail"},
-        {label: "Push", html: (r) => r.pushStatus ? pill(r.pushStatus, r.pushStatus === "sent" ? "ok" : r.pushStatus === "failed" || r.pushStatus === "rejected" ? "bad" : "") : "—"},
-      ], list)}</div>`);
-    if (send) {
-      $("#bc-send").onclick = async (e) => {
-        const title = $("#bc-title").value.trim();
-        const body = $("#bc-body").value.trim();
-        if (!title) return toast("Please write a title.", true);
-        const target = $("#bc-aud").value;
-        if (!confirm(`Send this to ${target === "paid_tier" ? "every paid account" : "every NavGati user"} now?`)) return;
-        const r = await act(e.target, () => api("POST", "/broadcasts", {title, body, target, type: $("#bc-type").value}));
-        if (r) { toast(r.ok ? "Sent." : "Saved, but the push failed: " + r.pushError, !r.ok); renderBroadcasts(); }
-      };
-    }
+      ${send ? `<div class="bc-grid"><div class="card"><h2>New broadcast</h2>
+        <p class="sub">“Everyone” and “Paid plans only” go to the app's announcement inbox; other audiences go to each company's Notifications. All get a push.</p>
+        <div class="row"><label>Type<select id="bc-type">${ME.catalog.broadcastTypes.map((t) => `<option value="${esc(t)}">${esc(t.charAt(0).toUpperCase() + t.slice(1))}</option>`).join("")}</select></label>
+          <label>Icon<select id="bc-icon">${meta.icons.map((i) => `<option value="${esc(i)}">${esc(i.replace(/_/g, " "))}</option>`).join("")}</select></label></div>
+        <label>Title (max 65)<div class="fmtrow"><input id="bc-title" maxlength="65">${toggles("t")}</div></label>
+        <label>Message (max 240)<div class="fmtrow"><textarea id="bc-body" maxlength="240"></textarea><span class="fmtcol">${toggles("b")}</span></div></label>
+        <div class="row"><label>Background<input type="color" id="bc-bg"></label><label>Text colour<input type="color" id="bc-fg"></label>
+          <label>Accent (icon & button)<input type="color" id="bc-ac"></label></div>
+        <div id="bc-promo" class="hidden section card"><h3>Promo picture</h3>
+          <p class="fine">JPG, PNG or WebP up to 1 MB · GIF up to 3 MB. Shown in the expanded card, the pop-up and the phone tray.</p>
+          <div class="actions" style="justify-content:flex-start"><input type="file" id="bc-file" accept="image/jpeg,image/png,image/webp,image/gif" style="width:auto"><button class="btn small hidden" id="bc-unpic">Remove picture</button></div>
+          <h3 style="margin-top:12px">Launch pop-up</h3>
+          <label class="chk"><input type="checkbox" id="bc-pop"> Show as a pop-up when the app opens</label>
+          <div class="row" id="bc-popx"><label>Times a day (per user)<input type="number" id="bc-perday" min="1" max="100" step="1" placeholder="e.g. 2"></label>
+          <label>Last day (blank = until you stop it)<input type="date" id="bc-end"></label></div></div>
+        <div class="row"><label>When tapped, open<select id="bc-act">${meta.actions.map((a) => `<option value="${esc(a.key)}">${esc(a.name)}</option>`).join("")}</select></label>
+          <label>Button text<input id="bc-actlabel" maxlength="24" placeholder="Open"></label></div>
+        <div id="bc-actx"></div>
+        <div class="row"><label>Audience<select id="bc-aud">${ME.catalog.audiences.map((a) => `<option value="${esc(a.key)}">${esc(a.name)}</option>`).join("")}</select></label></div>
+        <div id="bc-extra"></div>
+        <div class="section"><label class="chk"><input type="radio" name="bc-when" value="now" checked> Send now</label>
+          <label class="chk"><input type="radio" name="bc-when" value="later"> Schedule for later</label>
+          <div id="bc-whenx" class="hidden"><label>Date and time (India time)<input type="datetime-local" id="bc-at"></label>
+          <p class="fine">Only future times can be picked (at least 5 minutes ahead, up to 180 days).</p></div></div>
+        <div class="actions"><button class="btn" id="bc-preview">How many will get it?</button><button class="btn primary" id="bc-send">Send now</button></div>
+        <p class="fine" id="bc-count"></p></div>
+        <div class="card bc-prev"><h2>Preview</h2><div id="bc-pv"></div></div></div>` : ""}
+      <div class="section"><h2>Pushed & scheduled</h2>
+        <div class="toolbar"><input id="bf-q" placeholder="Search title or message">
+          <select id="bf-status"><option value="">All statuses</option><option value="scheduled">Scheduled</option><option value="sent">Sent</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option></select>
+          <select id="bf-type"><option value="">All types</option>${ME.catalog.broadcastTypes.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}</select>
+          <select id="bf-aud"><option value="">All audiences</option><option value="all_users">Everyone</option><option value="paid_tier">Paid plans only</option><option value="targeted">Chosen / filtered companies</option></select>
+          <label class="chk"><input type="checkbox" id="bf-pop"> Pop-ups running</label>
+          <label class="fine">From<input type="date" id="bf-from" style="min-width:0"></label><label class="fine">To<input type="date" id="bf-to" style="min-width:0"></label></div>
+        <div id="bf-list"></div></div>`);
+    const drawList = () => {
+      const q = $("#bf-q").value.trim().toLowerCase();
+      const st = $("#bf-status").value;
+      const ty = $("#bf-type").value;
+      const au = $("#bf-aud").value;
+      const po = $("#bf-pop").checked;
+      const from = $("#bf-from").value;
+      const to = $("#bf-to").value;
+      const rows = list.filter((r) => (!q || `${r.title} ${r.body}`.toLowerCase().includes(q)) && (!st || r.status === st) &&
+        (!ty || r.type === ty) && (!au || (au === "targeted" ? !["all_users", "paid_tier"].includes(r.target) : r.target === au)) &&
+        (!po || (r.popup && r.popup.active)) && (!from || localInput(Date.parse(r.at)).slice(0, 10) >= from) &&
+        (!to || localInput(Date.parse(r.at)).slice(0, 10) <= to));
+      $("#bf-list").innerHTML = `<p class="fine">${num(rows.length)} shown · ${num(list.filter((r) => r.status === "scheduled").length)} scheduled</p>` + table([
+        {label: "When", html: (r) => `${fmtDate(r.at)}${r.status === "scheduled" ? `<div class="fine">scheduled</div>` : r.scheduled ? `<div class="fine">was scheduled</div>` : ""}`},
+        {label: "Title", html: (r) => `<b>${esc(r.title)}</b>${r.media ? " 🖼" : ""}<div class="fine">${esc((r.body || "").slice(0, 70))}</div>`},
+        {label: "Audience", html: (r) => pill(r.audience || r.target, "info")},
+        {label: "Type", html: (r) => typePill(r.type)},
+        {label: "Tap opens", html: (r) => esc(actionName(r.action))},
+        {label: "Status", html: (r) => `${statusPill(r.status)}${r.error ? `<div class="fine" title="${esc(r.error)}">${esc(r.error.slice(0, 50))}</div>` : ""}${r.popup ? `<div class="fine">pop-up ${r.popup.active ? `on · ${esc(r.popup.perDay)}×/day` : "off"}</div>` : ""}`},
+        {label: "Push", html: (r) => esc(r.push || "—")},
+        {label: "", html: (r) => `<button class="btn small" data-pv="${esc(r.id)}">Preview</button>${send && r.status === "scheduled" ? ` <button class="btn small primary" data-ed="${esc(r.id)}">Edit</button>` : ""}${send && r.popup && r.popup.active ? ` <button class="btn small" data-stop="${esc(r.id)}">Stop pop-up</button>` : ""}`},
+      ], rows);
+      const byId = (id) => list.find((r) => r.id === id);
+      document.querySelectorAll("[data-pv]").forEach((b) => (b.onclick = () => {
+        const r = byId(b.dataset.pv);
+        modal(`<h2>${esc(r.title)}</h2><div class="bc-prev">${bcPreviewHtml({...r, design: r.design || {bg: "#FFFFFF", fg: "#0F172A", accent: "#16A34A", icon: "notifications_active", tb: true}, popup: r.popup})}</div>
+          <div class="actions"><button class="btn" data-close>Close</button></div>`);
+      }));
+      document.querySelectorAll("[data-ed]").forEach((b) => (b.onclick = () => editScheduled(byId(b.dataset.ed))));
+      document.querySelectorAll("[data-stop]").forEach((b) => (b.onclick = async (e) => {
+        if (!confirm("Stop this pop-up now? Phones stop showing it at the next app launch.")) return;
+        if (await act(e.target, () => api("PUT", `/broadcasts/popups/${encodeURIComponent(b.dataset.stop)}`, {active: false}), "Pop-up stopped.")) renderBroadcasts();
+      }));
+    };
+    ["#bf-q", "#bf-status", "#bf-type", "#bf-aud", "#bf-pop", "#bf-from", "#bf-to"].forEach((s) => ($(s).oninput = $(s).onchange = drawList));
+    drawList();
+    if (!send) return;
+
+    // ── the form ──
+    const flags = {tb: true, ti: false, tu: false, bb: false, bi: false, bu: false};
+    const applyLook = () => {
+      const l = meta.looks[$("#bc-type").value];
+      $("#bc-bg").value = l.bg; $("#bc-fg").value = l.fg; $("#bc-ac").value = l.accent; $("#bc-icon").value = l.icon;
+    };
+    const message = () => {
+      const kind = $("#bc-act").value;
+      const promo = $("#bc-type").value === "promo";
+      const action = kind ? {kind, label: $("#bc-actlabel").value.trim(),
+        ...(kind === "load" && $("#bx-load") ? {loadId: $("#bx-load").value, loadLabel: $("#bx-load").selectedOptions[0] ? $("#bx-load").selectedOptions[0].textContent : ""} : {}),
+        ...(kind === "url" && $("#bx-url") ? {url: $("#bx-url").value.trim()} : {})} : {kind: ""};
+      return {title: $("#bc-title").value.trim(), body: $("#bc-body").value.trim(), type: $("#bc-type").value,
+        design: {bg: $("#bc-bg").value, fg: $("#bc-fg").value, accent: $("#bc-ac").value, icon: $("#bc-icon").value, ...flags},
+        media: promo ? BC.media : null, action,
+        popup: promo && $("#bc-pop").checked ? {enabled: true, perDay: Number($("#bc-perday").value), endDate: $("#bc-end").value} : null};
+    };
+    const drawPreview = () => { $("#bc-pv").innerHTML = bcPreviewHtml(message()); };
+    document.querySelectorAll(".fmt").forEach((b) => (b.onclick = () => {
+      flags[b.dataset.f] = !flags[b.dataset.f];
+      b.classList.toggle("primary", flags[b.dataset.f]);
+      drawPreview();
+    }));
+    document.querySelectorAll(".fmt").forEach((b) => b.classList.toggle("primary", flags[b.dataset.f]));
+    const drawType = () => {
+      applyLook();
+      const promo = $("#bc-type").value === "promo";
+      $("#bc-promo").classList.toggle("hidden", !promo);
+      drawPreview();
+    };
+    $("#bc-type").onchange = drawType;
+    ["#bc-title", "#bc-body", "#bc-bg", "#bc-fg", "#bc-ac", "#bc-icon", "#bc-actlabel", "#bc-perday", "#bc-end"].forEach((s) => ($(s).oninput = $(s).onchange = drawPreview));
+    $("#bc-end").min = todayLocal();
+    const drawPop = () => { $("#bc-popx").classList.toggle("hidden", !$("#bc-pop").checked); drawPreview(); };
+    $("#bc-pop").onchange = drawPop;
+    $("#bc-file").onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const max = f.type === "image/gif" ? meta.limits.gifBytes : meta.limits.imageBytes;
+      if (f.size > max) { e.target.value = ""; return toast(f.type === "image/gif" ? "GIFs can be up to 3 MB." : "Pictures can be up to 1 MB.", true); }
+      const b64 = await new Promise((ok, no) => { const rd = new FileReader(); rd.onload = () => ok(String(rd.result).split(",")[1]); rd.onerror = no; rd.readAsDataURL(f); });
+      const r = await act(e.target, () => api("POST", "/broadcasts/media", {b64}), "Picture uploaded.");
+      if (r) { BC.media = {url: r.url, kind: r.kind}; $("#bc-unpic").classList.remove("hidden"); drawPreview(); } else e.target.value = "";
+    };
+    $("#bc-unpic").onclick = () => { BC.media = null; $("#bc-file").value = ""; $("#bc-unpic").classList.add("hidden"); drawPreview(); };
+    const drawAct = () => {
+      const k = $("#bc-act").value;
+      $("#bc-actx").innerHTML = k === "load" ? (meta.loads.length ? `<label>Load to open<select id="bx-load">${meta.loads.map((l) => `<option value="${esc(l.id)}">${esc(l.label)}${l.postedDate ? " · " + esc(l.postedDate) : ""}</option>`).join("")}</select></label>` :
+        `<div class="note warn">There are no open loads on the board right now.</div>`) :
+        k === "url" ? `<label>Web page address<input id="bx-url" maxlength="500" placeholder="https://example.com/offer"></label>
+          <p class="fine">Before leaving the app, users are asked to confirm (NavGati isn't responsible for outside websites).</p>` : "";
+      ["#bx-load", "#bx-url"].forEach((s) => { if ($(s)) $(s).oninput = $(s).onchange = drawPreview; });
+      drawPreview();
+    };
+    $("#bc-act").onchange = drawAct;
+
+    // Audience: tick-box list of companies
+    const drawPicker = () => {
+      const q = ($("#cp-q") ? $("#cp-q").value : "").trim().toLowerCase();
+      const tier = $("#cp-tier") ? $("#cp-tier").value : "";
+      const shown = BC.companies.filter((c) => (!q || `${c.name} ${c.uid} ${c.phone4} ${c.state}`.toLowerCase().includes(q)) && (tier === "" || String(c.tier) === tier));
+      $("#cp-n").textContent = `${BC.picked.size} selected · ${shown.length} shown of ${BC.companies.length}`;
+      $("#cp-list").innerHTML = shown.slice(0, 1000).map((c) => `<label class="cp-row"><input type="checkbox" data-u="${esc(c.uid)}" ${BC.picked.has(c.uid) ? "checked" : ""}>
+        <span><b>${esc(c.name)}</b> <span class="fine">${esc(ME.catalog.tiers[c.tier] || "")}${c.state ? " · " + esc(c.state) : ""}${c.phone4 ? " · ••" + esc(c.phone4) : ""}</span></span></label>`).join("") ||
+        `<div class="empty">No companies match.</div>`;
+      $("#cp-list").querySelectorAll("input[data-u]").forEach((i) => (i.onchange = () => {
+        if (i.checked) BC.picked.add(i.dataset.u); else BC.picked.delete(i.dataset.u);
+        $("#cp-n").textContent = `${BC.picked.size} selected · ${shown.length} shown of ${BC.companies.length}`;
+      }));
+      $("#cp-all").onclick = () => { shown.forEach((c) => BC.picked.add(c.uid)); drawPicker(); };
+      $("#cp-none").onclick = () => { BC.picked.clear(); drawPicker(); };
+    };
+    const drawExtra = async () => {
+      const t = $("#bc-aud").value;
+      $("#bc-count").textContent = "";
+      $("#bc-extra").innerHTML = t === "plan" ? `<label>Plan<select id="bx-tier">${ME.catalog.tiers.map((x, i) => `<option value="${i}">${esc(x)}</option>`).join("")}</select></label>` :
+        t === "state" ? `<label>State (first 2 digits of the company's GSTIN)<select id="bx-state">${Object.entries(ME.catalog.gstStates).map(([c, n]) => `<option value="${c}">${esc(n)} (${c})</option>`).join("")}</select></label>` :
+        t === "city" ? `<label>City or area (matched in the company address)<input id="bx-city" maxlength="60" placeholder="Surat"></label>` :
+        t === "companies" ? `<div class="card cp"><div class="toolbar"><input id="cp-q" placeholder="Search company, state, last 4 digits of phone">
+          <select id="cp-tier"><option value="">All plans</option>${ME.catalog.tiers.map((x, i) => `<option value="${i}">${esc(x)}</option>`).join("")}</select>
+          <button class="btn small" id="cp-all">Tick all shown</button><button class="btn small" id="cp-none">Clear</button></div>
+          <p class="fine" id="cp-n">Loading companies…</p><div id="cp-list" class="cp-list"></div></div>` : "";
+      $("#bc-preview").classList.toggle("hidden", t === "all_users" || t === "paid_tier");
+      if (t === "companies") {
+        if (!BC.companies) BC.companies = await api("GET", "/broadcasts/companies").catch((e) => { toast(e.message, true); return []; });
+        $("#cp-q").oninput = drawPicker;
+        $("#cp-tier").onchange = drawPicker;
+        drawPicker();
+      }
+    };
+    const audience = () => {
+      const v = (id) => ($(id) ? $(id).value : "");
+      return {target: $("#bc-aud").value, tier: v("#bx-tier"), state: v("#bx-state"), city: v("#bx-city"), uids: [...BC.picked]};
+    };
+    $("#bc-aud").onchange = drawExtra;
+    // Send now / schedule (future only)
+    const setMin = () => { $("#bc-at").min = localInput(Date.now() + 5 * 60e3); $("#bc-at").max = localInput(Date.now() + 180 * 864e5); };
+    document.querySelectorAll("[name=bc-when]").forEach((r) => (r.onchange = () => {
+      const later = $("[name=bc-when]:checked").value === "later";
+      $("#bc-whenx").classList.toggle("hidden", !later);
+      $("#bc-send").textContent = later ? "Schedule" : "Send now";
+      if (later) { setMin(); if (!$("#bc-at").value) $("#bc-at").value = localInput(Date.now() + 60 * 60e3); }
+    }));
+    $("#bc-preview").onclick = async (e) => {
+      const r = await act(e.target, () => api("POST", "/broadcasts", {...message(), title: $("#bc-title").value.trim() || "preview", ...audience(), preview: true}));
+      if (r) $("#bc-count").textContent = r.everyone ? `Goes to ${r.label}.` : `${r.companies} companies match (${r.label}).`;
+    };
+    $("#bc-send").onclick = async (e) => {
+      const m = message();
+      if (!m.title) return toast("Please write a title.", true);
+      if (m.popup && !(Number.isInteger(m.popup.perDay) && m.popup.perDay >= 1)) return toast("Enter how many times a day the pop-up shows.", true);
+      const later = $("[name=bc-when]:checked").value === "later";
+      let sendAt = "";
+      if (later) {
+        const ms = new Date($("#bc-at").value).getTime();
+        if (!$("#bc-at").value || Number.isNaN(ms) || ms < Date.now() + 2 * 60e3) return toast("Pick a date and time in the future.", true);
+        sendAt = new Date(ms).toISOString();
+      }
+      const aud = audience();
+      const pv = await act(e.target, () => api("POST", "/broadcasts", {...m, ...aud, preview: true}));
+      if (!pv) return;
+      const who = pv.everyone ? pv.label : `${pv.companies} companies (${pv.label})`;
+      if (!confirm(later ? `Schedule this for ${who} on ${fmtDate(sendAt)}?` : `Send this to ${who} now?`)) return;
+      const r = await act(e.target, () => api("POST", "/broadcasts", {...m, ...aud, when: later ? "later" : "now", sendAt}));
+      if (!r) return;
+      toast(r.scheduled ? `Scheduled for ${fmtDate(r.sendAt)}.` : r.kind === "targeted" ? `Sent to ${r.companies} companies · ${r.pushed} phones got the push.` :
+        r.ok ? "Sent." : "Saved, but the push failed: " + r.pushError, r.ok === false);
+      renderBroadcasts();
+    };
+    drawType();
+    drawPop();
+    drawAct();
+    drawExtra();
+  }
+
+  // Edit a scheduled broadcast: new time, send now, or cancel.
+  function editScheduled(r) {
+    const m = modal(`<h2>Scheduled · ${esc(r.title)}</h2><p class="sub">${esc(r.audience)} · now set for ${fmtDate(r.sendAt)}</p>
+      <label>New date and time (India time)<input type="datetime-local" id="es-at" value="${esc(localInput(Date.parse(r.sendAt)))}"></label>
+      <p class="fine">Only future times (at least 5 minutes ahead).</p>
+      <div class="actions"><button class="btn danger" id="es-cancel">Cancel broadcast</button><span class="sp"></span>
+      <button class="btn" id="es-now">Send now</button><button class="btn primary" id="es-save">Save new time</button><button class="btn" data-close>Close</button></div>`);
+    $("#es-at", m).min = localInput(Date.now() + 5 * 60e3);
+    $("#es-at", m).max = localInput(Date.now() + 180 * 864e5);
+    const done = (msg) => { closeModal(); toast(msg); renderBroadcasts(); };
+    $("#es-save", m).onclick = async (e) => {
+      const ms = new Date($("#es-at", m).value).getTime();
+      if (Number.isNaN(ms) || ms < Date.now() + 2 * 60e3) return toast("Pick a date and time in the future.", true);
+      const x = await act(e.target, () => api("PUT", `/broadcasts/scheduled/${encodeURIComponent(r.id)}`, {action: "reschedule", sendAt: new Date(ms).toISOString()}));
+      if (x) done(`Moved to ${fmtDate(x.sendAt)}.`);
+    };
+    $("#es-now", m).onclick = async (e) => {
+      if (!confirm("Send this broadcast now instead of at the scheduled time?")) return;
+      const x = await act(e.target, () => api("PUT", `/broadcasts/scheduled/${encodeURIComponent(r.id)}`, {action: "send_now"}));
+      if (x) done(x.failed ? "Couldn't send: " + x.error : "Sent.");
+    };
+    $("#es-cancel", m).onclick = async (e) => {
+      if (!confirm("Cancel this scheduled broadcast? It will not be sent.")) return;
+      const x = await act(e.target, () => api("PUT", `/broadcasts/scheduled/${encodeURIComponent(r.id)}`, {action: "cancel"}));
+      if (x) done("Cancelled.");
+    };
   }
 
   // ── Companies ─────────────────────────────────────────────────
@@ -421,10 +698,16 @@
         <dt>Signed up</dt><dd>${fmtDate(d.auth.created)}</dd><dt>Last sign-in</dt><dd>${fmtDate(d.auth.lastSignIn)}</dd>
         <dt>Data</dt><dd>${num(d.counts.trips)} trips · ${num(d.counts.vehicles)} vehicles · ${num(d.counts.drivers)} drivers · ${num(d.counts.loads)} loads · ${num(d.counts.kredx)} KredX</dd>
         <dt>Consents</dt><dd>${d.consents.length ? d.consents.map((c) => `${esc(c.version)}: ${Object.entries(c.purposes).map(([k, v]) => `${esc(k)} ${v ? "✔" : "✘"}`).join(", ")}`).join("<br>") : "—"}</dd>
+        <dt>App</dt><dd>${d.appInfo ? `${esc(d.appInfo.version || "?")}+${esc(d.appInfo.build || "?")}${d.appInfo.patch ? " (patch " + esc(d.appInfo.patch) + ")" : ""} · ${esc(d.appInfo.platform || "")} ${esc(d.appInfo.os || "")} · last seen ${esc(d.appInfo.lastSeenDay || "—")}` : "Not reported (older app)"}</dd>
       </dl>
       <div class="actions" style="justify-content:flex-start">
         ${can("network.view") ? `<button class="btn small" data-go="trips">Trips</button><button class="btn small" data-go="drivers">Drivers</button><button class="btn small" data-go="vehicles">Vehicles</button>` : ""}
-        ${can("verify.view") ? `<button class="btn small" data-go="verify">Document checks</button>` : ""}</div>
+        ${can("verify.view") ? `<button class="btn small" data-go="verify">Document checks</button>` : ""}
+        ${can("fleet.view") ? `<button class="btn small" data-go="fleet/company">GPS hub</button>` : ""}</div>
+      <div class="section card"><h2>Notes & follow-ups</h2><p class="sub">Only NavGati staff see these.</p><div id="u-notes" class="fine">Loading…</div>
+        ${can("notes.edit") ? `<div class="row"><label>New note<input id="un-text" maxlength="2000" placeholder="Called — interested in Business plan"></label>
+        <label>Follow up on (optional)<input id="un-fu" type="date"></label></div><div class="actions"><button class="btn" id="un-add">Add note</button></div>` : ""}</div>
+      <div class="section card"><h2>Team members</h2><p class="sub">Staff logins this company added in the app's GPS & Operations hub.</p><div id="u-team" class="fine">Loading…</div></div>
       <div class="section card"><h2>Plan & add-ons</h2><p class="sub">Now ${money(d.subscription.monthly)}/month · ${esc(d.role || "")}</p>
         <div class="row"><label>Plan<select id="u-tier" ${edit ? "" : "disabled"}>${ME.catalog.tiers.map((t, i) => `<option value="${i}" ${d.subscription.tier === i ? "selected" : ""}>${esc(t)} (${money(ME.catalog.tierPrices[i])})</option>`).join("")}</select></label>
         <label>Valid until<input id="u-exp" type="date" value="${esc(d.subscription.expiryDate)}" ${edit ? "" : "disabled"}></label></div>
@@ -445,6 +728,35 @@
         <label>Data request id (optional, marks it completed)<input id="u-del-req"></label>
         <div class="actions"><button class="btn danger" id="u-del">Delete this account</button></div></div>` : ""}
       <div class="actions"><button class="btn" data-close>Close</button></div>`;
+    const loadNotes = async () => {
+      const notes = await api("GET", "/notes?uid=" + encodeURIComponent(uid)).catch(() => []);
+      $("#u-notes").innerHTML = notes.length ? notes.map((n) => `<div class="switch-row"><span>${esc(n.text)}<div class="fine">${esc(n.by)} · ${fmtDate(n.at)}${n.followUp ? ` · follow up <b>${esc(n.followUp)}</b>` : ""}</div></span>
+        ${n.done ? pill("done", "ok") : can("notes.edit") && n.followUp ? `<button class="btn small" data-nd="${esc(n.id)}">Mark done</button>` : ""}</div>`).join("") : "No notes yet.";
+      $("#u-notes").querySelectorAll("[data-nd]").forEach((b) => (b.onclick = async (e) => {
+        if (await act(e.target, () => api("PUT", "/notes/" + encodeURIComponent(b.dataset.nd), {done: true}))) loadNotes();
+      }));
+    };
+    const loadTeam = async () => {
+      const team = await api("GET", `/users/${encodeURIComponent(uid)}/team`).catch(() => []);
+      $("#u-team").innerHTML = team.length ? team.map((t) => `<div class="switch-row"><span><b>${esc(t.name || "—")}</b> · ${esc(t.phone)} · ${esc(t.role)}
+        <div class="fine">${t.status === "removed" ? "Removed " + fmtDate(t.removedAt) : t.joined ? "Signed in" : "Invited, not signed in yet"}</div></span>
+        ${t.status !== "removed" && can("team.edit") ? `<button class="btn small danger" data-tm="${esc(t.id)}">Remove login</button>` : ""}</div>`).join("") : "No team members.";
+      $("#u-team").querySelectorAll("[data-tm]").forEach((b) => (b.onclick = async (e) => {
+        if (!confirm("Remove this staff login? They are signed out and lose access to this company.")) return;
+        if (await act(e.target, () => api("PUT", `/users/${encodeURIComponent(uid)}/team/${encodeURIComponent(b.dataset.tm)}`, {action: "remove"}), "Removed.")) loadTeam();
+      }));
+    };
+    loadNotes();
+    loadTeam();
+    if (can("notes.edit")) {
+      $("#un-add").onclick = async (e) => {
+        if (await act(e.target, () => api("POST", "/notes", {uid, text: $("#un-text").value, followUp: $("#un-fu").value}), "Note added.")) {
+          $("#un-text").value = "";
+          $("#un-fu").value = "";
+          loadNotes();
+        }
+      };
+    }
     if (edit) {
       $("#u-plan").onclick = (e) => act(e.target, () => api("PUT", `/users/${encodeURIComponent(uid)}/plan`,
         {tier: Number($("#u-tier").value), expiryDate: $("#u-exp").value,
@@ -643,18 +955,60 @@
 
   // ── Fleet ─────────────────────────────────────────────────────
   async function renderFleet() {
-    const d = await api("GET", "/fleet");
-    setPage(`<div class="grid">
-        <div class="card kpi"><div class="n">${num(d.liveSharing.length)}</div><div class="l">Vehicles sharing live now</div></div>
-        <div class="card kpi"><div class="n">${num(d.alerts.length)}</div><div class="l">Tracker alerts (7 days)</div></div>
-        <div class="card kpi"><div class="n">${num(d.trackers)}</div><div class="l">GPS trackers registered</div></div>
-        <div class="card kpi"><div class="n">${num(d.vehicleStatus.length)}</div><div class="l">Vehicle status records</div></div></div>
-      <div class="section"><h2>Live sharing</h2>${table([{label: "Vehicle", key: "vehicleNo"}, {label: "Route", key: "route"},
-        {label: "Speed", key: "speed"}, {label: "Updated", html: (r) => fmtDate(r.updatedAt)}], d.liveSharing)}</div>
-      <div class="section"><h2>Recent tracker alerts</h2>${table([{label: "When", html: (r) => fmtDate(r.createdAt)},
-        {label: "Type", key: "type"}, {label: "Vehicle", key: "vehicleNo"}, {label: "Message", key: "message"}], d.alerts)}</div>
-      <div class="section"><h2>Vehicle status</h2>${table([{label: "Vehicle", key: "vehicleNo"}, {label: "Status", key: "status"},
-        {label: "Driver", key: "driverName"}, {label: "Updated", html: (r) => fmtDate(r.updatedAt)}], d.vehicleStatus)}</div>`);
+    const parts = location.hash.split("/");
+    const tab = ["live", "trackers", "company"].includes(parts[1]) ? parts[1] : "live";
+    const uid = decodeURIComponent(parts[2] || "");
+    setPage(`<div class="tabs">${[["live", "Live sharing & alerts"], ["trackers", "GPS trackers"], ["company", "One company's GPS hub"]]
+      .map(([k, l]) => `<button data-ft="${k}" class="${k === tab ? "on" : ""}">${l}</button>`).join("")}</div><div id="ft"><div class="empty">Loading…</div></div>`);
+    document.querySelectorAll("[data-ft]").forEach((b) => (b.onclick = () => { location.hash = "fleet/" + b.dataset.ft; }));
+    const box = $("#ft");
+    if (tab === "live") {
+      const d = await api("GET", "/fleet");
+      box.innerHTML = `<div class="grid">
+          <div class="card kpi"><div class="n">${num(d.liveSharing.length)}</div><div class="l">Vehicles sharing live now</div></div>
+          <div class="card kpi"><div class="n">${num(d.alerts.length)}</div><div class="l">Tracker alerts (7 days)</div></div>
+          <div class="card kpi"><div class="n">${num(d.trackers)}</div><div class="l">GPS trackers registered</div></div>
+          <div class="card kpi"><div class="n">${num(d.vehicleStatus.length)}</div><div class="l">Vehicle status records</div></div></div>
+        <div class="section"><h2>Live sharing</h2>${table([{label: "Vehicle", key: "vehicleNo"}, {label: "Route", key: "route"},
+          {label: "Speed", key: "speed"}, {label: "Updated", html: (r) => fmtDate(r.updatedAt)}], d.liveSharing)}</div>
+        <div class="section"><h2>Recent tracker alerts</h2>${table([{label: "When", html: (r) => fmtDate(r.createdAt)},
+          {label: "Type", key: "type"}, {label: "Vehicle", key: "vehicleNo"}, {label: "Message", key: "message"}], d.alerts,
+          (r) => r.owner && (location.hash = "fleet/company/" + encodeURIComponent(r.owner)))}</div>
+        <div class="section"><h2>Vehicle status</h2>${table([{label: "Vehicle", key: "vehicleNo"}, {label: "Status", key: "status"},
+          {label: "Driver", key: "driverName"}, {label: "Updated", html: (r) => fmtDate(r.updatedAt)}], d.vehicleStatus)}</div>`;
+    } else if (tab === "trackers") {
+      const rows = await api("GET", "/fleet/trackers");
+      box.innerHTML = `<p class="fine">${num(rows.length)} trackers linked from the app's GPS & Operations hub. Click one to open that company's hub data.</p>` +
+        table([{label: "Company", key: "company"}, {label: "Vehicle", html: (r) => `<span class="mono">${esc(r.vehicleNo)}</span>`},
+          {label: "Device", html: (r) => `<span class="mono">${esc(r.imei)}</span>`},
+          {label: "Tracking", html: (r) => r.trackingEnabled ? pill("On", "ok") : pill("Off", "")},
+          {label: "Every", html: (r) => r.intervalSec ? r.intervalSec + " s" : "—"}, {label: "Linked", html: (r) => fmtDate(r.linkedAt)}],
+        rows, (r) => { location.hash = "fleet/company/" + encodeURIComponent(r.ownerUid); });
+    } else {
+      box.innerHTML = `<div class="toolbar"><input id="fg-uid" placeholder="Company account id" value="${esc(uid)}" style="min-width:300px"><button class="btn" id="fg-go">Show</button></div><div id="fg"></div>`;
+      $("#fg-go").onclick = () => { location.hash = "fleet/company/" + encodeURIComponent($("#fg-uid").value.trim()); };
+      if (!uid) { $("#fg").innerHTML = `<p class="empty">Enter an account id, or open a company from the GPS trackers tab.</p>`; return; }
+      const d = await api("GET", "/fleet/company/" + encodeURIComponent(uid));
+      const sec = (t, rows, cols) => `<div class="section"><h2>${t} <span class="fine">(${rows.length})</span></h2>${table(cols, rows)}</div>`;
+      $("#fg").innerHTML = `<div class="grid">
+          <div class="card kpi"><div class="n">${num(d.trackers.length)}</div><div class="l">Trackers</div></div>
+          <div class="card kpi blue"><div class="n">${num(d.live.length)}</div><div class="l">Live positions</div></div>
+          <div class="card kpi ${d.healthAlerts.filter((x) => x.open).length ? "bad" : ""}"><div class="n">${num(d.healthAlerts.filter((x) => x.open).length)}</div><div class="l">Open engine-health alerts</div></div>
+          <div class="card kpi warn"><div class="n">${num(d.alerts.filter((x) => x.severity === "high" && !x.acknowledged).length)}</div><div class="l">Serious alerts not handled</div></div></div>` +
+        sec("Daily reports", d.reports, [{label: "Day", key: "date"}, {label: "Events", key: "total"}, {label: "Serious", key: "high"}, {label: "Not handled", key: "unacked"}]) +
+        sec("Alerts (latest 100)", d.alerts, [{label: "When", html: (r) => fmtDate(r.createdAt)}, {label: "Type", key: "type"},
+          {label: "Severity", html: (r) => pill(r.severity, r.severity === "high" ? "bad" : r.severity === "medium" ? "warn" : "")},
+          {label: "Vehicle", key: "vehicleNo"}, {label: "Message", key: "message"}, {label: "Handled", html: (r) => r.acknowledged ? "Yes" : "—"}]) +
+        sec("Live positions", d.live, [{label: "Vehicle", key: "vehicleNo"}, {label: "Speed", key: "speed"}, {label: "Ignition", html: (r) => r.ignition === true ? "On" : r.ignition === false ? "Off" : "—"},
+          {label: "Where", html: (r) => r.lat ? `<span class="mono">${Number(r.lat).toFixed(4)}, ${Number(r.lng).toFixed(4)}</span>` : "—"}, {label: "At", html: (r) => fmtDate(r.at || r.updatedAt)}]) +
+        sec("Fuel events", d.fuelEvents, [{label: "When", html: (r) => fmtDate(r.at)}, {label: "Vehicle", key: "vehicleNo"}, {label: "Event", key: "kind"}, {label: "Litres", key: "litres"}]) +
+        sec("Geofence events", d.geofenceEvents, [{label: "When", html: (r) => fmtDate(r.at)}, {label: "Vehicle", key: "vehicleNo"}, {label: "Place", key: "name"}, {label: "Event", key: "event"}]) +
+        sec("Engine health", d.healthAlerts, [{label: "When", html: (r) => fmtDate(r.at)}, {label: "Vehicle", key: "vehicleNo"}, {label: "Source", key: "source"},
+          {label: "Message", key: "message"}, {label: "Open", html: (r) => r.open ? pill("Open", "bad") : "Closed"}]) +
+        sec("Driver scores", d.driverScores, [{label: "Month", key: "month"}, {label: "Vehicle", key: "vehicleNo"}, {label: "Km", key: "km"},
+          {label: "Over-speed", key: "overspeed"}, {label: "Harsh braking", key: "harshBrake"}, {label: "Night minutes", key: "nightMin"}]) +
+        sec("Trackers", d.trackers, [{label: "Vehicle", key: "vehicleNo"}, {label: "Tracking", html: (r) => r.trackingEnabled === false ? "Off" : "On"}, {label: "Linked", html: (r) => fmtDate(r.linkedAt)}]);
+    }
   }
 
   // ── AI usage ──────────────────────────────────────────────────
@@ -805,11 +1159,15 @@
   async function renderReports() {
     const list = await api("GET", "/reports");
     const ex = can("reports.export");
-    setPage(`<div class="note">Downloads are recorded in the audit log. Contact details are masked unless your role allows them.</div>
+    setPage(`<div class="card"><h2>Consolidated report</h2><p class="sub">One file with everything: summary, revenue, companies, payments, upgrades, trips, vehicles in transit, trip timing, loads, complaints, KredX, document checks, fraud alerts and DPDP registers. Built when you press the button — nothing runs on a timer.</p>
+        <div class="actions" style="justify-content:flex-start">${ex ? `<button class="btn primary" id="cons-x">Download Excel</button>` : ""}
+        <button class="btn" disabled title="The slide design will be decided later">Slides (PowerPoint) — design pending</button></div></div>
+      <div class="note section">Downloads are recorded in the audit log. Contact details are masked unless your role allows them.</div>
       <div class="section">${table([{label: "Report", key: "title"},
         {label: "Download", html: (r) => ex ? `<button class="btn small" data-r="${esc(r.key)}" data-f="csv">CSV</button> <button class="btn small" data-r="${esc(r.key)}" data-f="xlsx">Excel</button>` : "—"}], list)}</div>`);
     document.querySelectorAll("[data-r]").forEach((b) => (b.onclick = (e) =>
       act(e.target, () => download(`/reports/${b.dataset.r}?format=${b.dataset.f}`, `${b.dataset.r}.${b.dataset.f}`))));
+    if (ex) $("#cons-x").onclick = (e) => act(e.target, () => download("/reports/consolidated/xlsx", "navgati-consolidated.xlsx"));
   }
 
   // ── Staff ─────────────────────────────────────────────────────
@@ -882,7 +1240,7 @@
         {label: "Party", key: "partyName"}, {label: "Route", key: "route"}, {label: "Vehicle", html: (r) => `<span class="mono">${esc(r.vehicleNo)}</span>`},
         {label: "Freight", html: (r) => `<span class="mono">${money(r.freightBilled)}</span>`},
         {label: "Received", html: (r) => `<span class="mono">${money(r.paymentReceived)}</span>`},
-        {label: "Stage", html: (r) => pill(r.phaseName, r.phase === "completed" ? "ok" : r.phase === "en_route" || r.phase === "dispatched" ? "info" : r.phase ? "warn" : "")}],
+        {label: "Stage", html: (r) => stagePill(r.phase, r.phaseName)}],
       total: (rows) => `${num(rows.length)} trips · ${money(rows.reduce((a, r) => a + r.freightBilled, 0))} billed`,
       open: openTrip},
     drivers: {path: "/network/drivers", title: "drivers", search: (r) => `${r.name} ${r.phone} ${r.dlNum} ${r.company}`,
@@ -952,12 +1310,83 @@
     await more();
   }
 
+  // ── Trip stages (Created → Dispatched → Loaded → En route → Unloaded → Delivered) ──
+  const ACTIVE = ["dispatched", "loading_docs_uploaded", "en_route", "unloading_docs_uploaded"];
+  function stagePill(phase, name) {
+    return pill(name || "Created", phase === "completed" ? "ok" : phase === "loading_docs_uploaded" || phase === "en_route" ? "info" : phase ? "warn" : "");
+  }
+  // Stage list with times and photo buttons (used in the trip windows).
+  function stageTimeline(r) {
+    const t = r.phaseTimes || {};
+    return `<div class="section"><h2>Trip stages</h2><dl class="kv">${ME.catalog.tripPhases.filter((p) => p.key).map((p) => {
+      const photo = (p.key === "loading_docs_uploaded" && r.loadPhoto) || (p.key === "unloading_docs_uploaded" && r.unloadPhoto);
+      return `<dt>${p.key === r.phase ? "▶ " : ""}${esc(p.name)}</dt><dd>${t[p.key] ? fmtDate(t[p.key]) : `<span class="fine">—</span>`}${photo ? ` <button class="btn small" data-photo="${esc(p.key)}">View photo</button>` : ""}</dd>`;
+    }).join("")}</dl></div>`;
+  }
+  function wirePhotos(m, r) {
+    m.querySelectorAll("[data-photo]").forEach((b) => (b.onclick = (e) => act(e.target, async () => {
+      const d = await api("GET", `/network/trips/${encodeURIComponent(r.uid)}/${encodeURIComponent(r.id)}/photo/${b.dataset.photo}`);
+      modal(`<h2>${b.dataset.photo === "loading_docs_uploaded" ? "Loading" : "Unloading"} photo</h2>
+        <p class="sub">${esc(r.vehicleNo)} · taken by ${esc(d.by === "driver" ? "driver " + (d.driverName || "") : "owner")} · ${fmtDate(d.at)}</p>
+        <img alt="Trip photo" style="max-width:100%;border-radius:8px" src="data:image/jpeg;base64,${d.b64.replace(/[^A-Za-z0-9+/=]/g, "")}">
+        <div class="actions"><button class="btn" data-close>Close</button></div>`);
+    })));
+  }
+
+  // ── Loaded / in transit (every vehicle on a trip right now) ──
+  async function renderInTransit() {
+    const uid = decodeURIComponent((location.hash.split("/")[1]) || "");
+    const d = await api("GET", "/network/intransit" + (uid ? "?uid=" + encodeURIComponent(uid) : ""));
+    const names = Object.fromEntries(ME.catalog.tripPhases.map((p) => [p.key, p.name]));
+    const k = (n, label, cls) => `<div class="card kpi ${cls || ""}"><div class="n">${num(n)}</div><div class="l">${esc(label)}</div></div>`;
+    setPage(`<div class="grid">${k(d.rows.length, "Vehicles loaded / in transit", "blue")}
+        ${ACTIVE.map((s) => k(d.byStage[s] || 0, names[s])).join("")}
+        ${k(d.overdue, "Past their ETA", d.overdue ? "bad" : "")}</div>
+      <div class="toolbar section"><input id="iq" placeholder="Search vehicle, driver, route, company">
+        <select id="is"><option value="">All stages</option>${ACTIVE.map((s) => `<option value="${s}">${esc(names[s])}</option>`).join("")}</select>
+        <label style="display:flex;align-items:center;gap:6px;white-space:nowrap;margin:0"><input type="checkbox" id="io" style="width:auto;flex:none;min-width:0;margin:0"> Past ETA only</label>
+        <input id="iu" placeholder="Only one company (account id)" value="${esc(uid)}" style="min-width:220px"><button class="btn" id="iu-go">Show</button>
+        ${uid ? `<button class="btn" id="iu-clear">All companies</button>` : ""}</div>
+      ${d.capped ? `<div class="note warn">Showing the first 1,000. Pick one company to see all of its trips.</div>` : ""}
+      <div id="il"></div><p class="fine">Press Refresh to update. A trip leaves this list when it's marked Delivered.</p>`);
+    const draw = () => {
+      const q = $("#iq").value.trim().toLowerCase();
+      const s = $("#is").value;
+      const o = $("#io").checked;
+      const shown = d.rows.filter((r) => (!q || `${r.vehicleNo} ${r.driverName} ${r.route} ${r.company} ${r.partyName}`.toLowerCase().includes(q)) &&
+        (!s || r.phase === s) && (!o || r.overdue));
+      $("#il").innerHTML = table([
+        {label: "Vehicle", html: (r) => `<b class="mono">${esc(r.vehicleNo || "—")}</b><div class="fine">${esc(r.company)}</div>`},
+        {label: "Driver", html: (r) => esc(r.driverName || "—")},
+        {label: "Route", html: (r) => `${esc(r.route || "—")}<div class="fine">${esc(r.material)}</div>`},
+        {label: "Stage", html: (r) => `${stagePill(r.phase, r.phaseName)}${r.byDriver ? ` <span class="fine">by driver</span>` : ""}`},
+        {label: "In stage for", html: (r) => r.hoursInStage === null ? `<span class="fine">—</span>` : `<span class="mono">${r.hoursInStage < 24 ? r.hoursInStage + " h" : Math.floor(r.hoursInStage / 24) + " d " + Math.round(r.hoursInStage % 24) + " h"}</span>`},
+        {label: "ETA", html: (r) => r.eta ? (r.overdue ? pill("late · " + fmtDate(r.eta), "bad") : fmtDate(r.eta)) : `<span class="fine">—</span>`},
+        {label: "Photos", html: (r) => (r.loadPhoto ? "📷 loading " : "") + (r.unloadPhoto ? "📷 unloading" : "") || `<span class="fine">—</span>`}],
+      shown, (r) => {
+        const m = modal(`<h2>${esc(r.vehicleNo)} · ${esc(r.phaseName)}</h2><p class="sub">${esc(r.company)} · ${esc(r.partyName)}</p>
+          <dl class="kv"><dt>Route</dt><dd>${esc(r.route || "—")}</dd><dt>Driver</dt><dd>${esc(r.driverName || "—")}</dd>
+          <dt>Material</dt><dd>${esc(r.material || "—")}</dd><dt>ETA</dt><dd>${r.eta ? fmtDate(r.eta) : "—"}${r.overdue ? " " + pill("past ETA", "bad") : ""}</dd></dl>
+          ${stageTimeline(r)}
+          <div class="actions"><a class="btn" href="#trips/${encodeURIComponent(r.uid)}">All trips of this company</a><button class="btn" data-close>Close</button></div>`);
+        wirePhotos(m, r);
+      });
+    };
+    $("#iq").oninput = draw;
+    $("#is").onchange = draw;
+    $("#io").onchange = draw;
+    $("#iu-go").onclick = () => { location.hash = "intransit/" + encodeURIComponent($("#iu").value.trim()); };
+    if (uid) $("#iu-clear").onclick = () => { location.hash = "intransit"; };
+    draw();
+  }
+
   function openTrip(r, reload) {
     const edit = can("trips.edit");
     const m = modal(`<h2>Trip · ${esc(r.partyName || r.id)}</h2><p class="sub">${esc(r.company)} · ${esc(r.date)}</p>
       <dl class="kv"><dt>Route</dt><dd>${esc(r.route || "—")}</dd><dt>Vehicle / driver</dt><dd>${esc(r.vehicleNo || "—")} / ${esc(r.driverName || "—")}</dd>
       <dt>Material</dt><dd>${esc(r.material || "—")}</dd><dt>E-way bill</dt><dd>${esc(r.eWayBillNo || "—")}</dd>
-      <dt>Freight / received</dt><dd>${money(r.freightBilled)} / ${money(r.paymentReceived)}</dd><dt>Stage</dt><dd>${esc(r.phaseName)}</dd></dl>
+      <dt>Freight / received</dt><dd>${money(r.freightBilled)} / ${money(r.paymentReceived)}</dd><dt>Stage</dt><dd>${stagePill(r.phase, r.phaseName)}</dd></dl>
+      ${stageTimeline(r)}
       ${edit ? `<div class="section card"><h2>Correct this trip</h2>
         <div class="note warn">This changes the company's own records. Only do it on the owner's request. Your reason and the old values go into the audit log.</div>
         <div class="row"><label>Stage<select id="tr-ph">${ME.catalog.tripPhases.map((p) => `<option value="${esc(p.key)}" ${p.key === r.phase ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
@@ -968,6 +1397,7 @@
         <div class="actions"><button class="btn primary" id="tr-save">Save correction</button></div></div>` :
         `<p class="fine">Only the super admin can correct trip records.</p>`}
       <div class="actions"><button class="btn" data-close>Close</button></div>`);
+    wirePhotos(m, r);
     if (!edit) return;
     $("#tr-save", m).onclick = async (e) => {
       const body = {reason: $("#tr-why", m).value.trim()};
@@ -1016,11 +1446,137 @@
   }
 
   // ── Payments & revenue ────────────────────────────────────────
+  const PAY_TABS = [["revenue", "Revenue & records"], ["requests", "Upgrade requests"], ["expiring", "Expiring soon"],
+    ["codes", "Promo & referral codes"], ["settings", "Payment settings"]];
   async function renderPayments() {
+    const tab = (location.hash.split("/")[1] || "revenue");
+    setPage(`<div class="tabs">${PAY_TABS.map(([k, l]) => `<button data-pt="${k}" class="${k === tab ? "on" : ""}">${l}${k === "requests" && BADGES.pay ? ` <span class="pill warn">${esc(BADGES.pay)}</span>` : ""}</button>`).join("")}</div><div id="pt"><div class="empty">Loading…</div></div>`);
+    document.querySelectorAll("[data-pt]").forEach((b) => (b.onclick = () => { location.hash = "payments/" + b.dataset.pt; }));
+    const box = $("#pt");
+    if (tab === "requests") return payRequests(box);
+    if (tab === "expiring") return payExpiring(box);
+    if (tab === "codes") return payCodes(box);
+    if (tab === "settings") return paySettings(box);
+    return payRevenue(box);
+  }
+
+  async function payRequests(box) {
+    const view = sessionStorage.getItem("pr-view") || "pending";
+    const rows = await api("GET", "/payments/requests?status=" + view);
+    const tiers = ME.catalog.tiers;
+    box.innerHTML = `<div class="note">Customers ask for a plan in the app and pay by UPI (or later Razorpay). Check the money has arrived, then approve: the plan switches on at once and the customer gets a message.</div>
+      <div class="toolbar section"><select id="pr-view">${["pending", "approved", "rejected", "all"].map((v) => `<option ${v === view ? "selected" : ""}>${v}</option>`).join("")}</select></div>` +
+      table([{label: "Asked", html: (r) => fmtDate(r.createdAt)}, {label: "Company", html: (r) => `<b>${esc(r.companyName)}</b><div class="fine">${esc(r.phone || "")}</div>`},
+        {label: "Change", html: (r) => `${esc(r.currentName)} → <b>${esc(r.requestedName)}</b>${r.addOns.length ? `<div class="fine">+ ${esc(r.addOns.join(", "))}</div>` : ""}`},
+        {label: "Amount", html: (r) => `<span class="mono">${money(r.amount)}</span>${r.discount ? `<div class="fine">${money(r.listPrice)} − ${money(r.discount)} (${esc(r.promoCode)})</div>` : ""}`},
+        {label: "Customer's note", key: "payerNote"},
+        {label: "Status", html: (r) => pill(r.status, r.status === "approved" ? "ok" : r.status === "rejected" ? "bad" : "warn")}], rows, (r) => {
+        const open = r.status === "pending" && can("upgrades.decide");
+        const m = modal(`<h2>${esc(r.companyName)}: ${esc(r.currentName)} → ${esc(r.requestedName)}</h2>
+          <dl class="kv"><dt>Amount due</dt><dd>${money(r.amount)}${r.discount ? ` (list ${money(r.listPrice)}, code ${esc(r.promoCode)} −${money(r.discount)})` : ""}</dd>
+          <dt>Add-ons</dt><dd>${esc(r.addOns.join(", ") || "—")}</dd><dt>Extra users / vehicle blocks</dt><dd>${esc(r.extraUsers)} / ${esc(r.extraVehicleBlocks)}</dd>
+          <dt>Months</dt><dd>${esc(r.months)}</dd><dt>Customer's note</dt><dd>${esc(r.payerNote || "—")}</dd>
+          ${r.decision ? `<dt>Decision</dt><dd>${esc(r.status)} by ${esc(r.decision.by)} ${r.decision.note ? "— " + esc(r.decision.note) : ""}${r.decision.expiryDate ? " · valid until " + esc(r.decision.expiryDate) : ""}</dd>` : ""}</dl>
+          ${open ? `<div class="section card"><h2>Approve after payment</h2>
+            <div class="row"><label>Received by<select id="rq-m">${ME.catalog.paymentMethods.map((x) => `<option>${esc(x)}</option>`).join("")}</select></label>
+            <label>Amount received ₹<input id="rq-amt" type="number" min="0" value="${esc(r.amount)}"></label></div>
+            <div class="row"><label>UTR / reference<input id="rq-ref" maxlength="60"></label><label>Valid until (blank = ${30 * r.months} days)<input id="rq-exp" type="date"></label></div>
+            <div class="actions"><button class="btn primary" id="rq-ok">Approve & switch plan on</button></div></div>
+            <div class="section card"><h2>Reject</h2><label>Reason (the customer sees it)<input id="rq-why" maxlength="300"></label>
+            <div class="actions"><button class="btn danger" id="rq-no">Reject</button></div></div>` : ""}
+          <div class="actions"><button class="btn" data-close>Close</button></div>`);
+        if (!open) return;
+        $("#rq-ok", m).onclick = async (e) => {
+          const out = await act(e.target, () => api("PUT", "/payments/requests/" + encodeURIComponent(r.id), {decision: "approve",
+            method: $("#rq-m", m).value, amount: Number($("#rq-amt", m).value), reference: $("#rq-ref", m).value, expiryDate: $("#rq-exp", m).value}),
+          "Approved. The plan is on and the customer has been told.");
+          if (out) { closeModal(); route(); }
+        };
+        $("#rq-no", m).onclick = async (e) => {
+          const out = await act(e.target, () => api("PUT", "/payments/requests/" + encodeURIComponent(r.id), {decision: "reject", note: $("#rq-why", m).value}), "Rejected. The customer has been told.");
+          if (out) { closeModal(); route(); }
+        };
+      });
+    $("#pr-view").onchange = () => { sessionStorage.setItem("pr-view", $("#pr-view").value); route(); };
+    void tiers;
+  }
+
+  async function payExpiring(box) {
+    const rows = await api("GET", "/payments/expiring");
+    box.innerHTML = `<div class="note">Plans ending within 7 days (or already ended). Customers get reminders automatically 7 days and 1 day before; when a plan ends it moves to Free. Use this list for follow-up calls.</div>` +
+      table([{label: "Company", key: "companyName"}, {label: "Plan", html: (r) => pill(r.tierName, "tan")},
+        {label: "Ends", key: "expiryDate"}, {label: "Days left", html: (r) => pill(r.daysLeft < 0 ? "ended" : r.daysLeft + " d", r.daysLeft <= 1 ? "bad" : "warn")},
+        {label: "₹/month", html: (r) => `<span class="mono">${money(r.monthly)}</span>`}], rows, (r) => openCompany(r.uid));
+  }
+
+  async function payCodes(box) {
+    const d = await api("GET", "/payments/codes");
+    const edit = can("promo.manage");
+    box.innerHTML = `${edit ? `<div class="card"><h2>New code</h2><p class="sub">Customers type it on the app's plan screen. <b>Discount</b> reduces the price of their upgrade request; <b>Free trial</b> switches a plan on straight away for the days you set.</p>
+        <div class="row three"><label>Code<input id="pc-code" maxlength="20" placeholder="DIWALI25"></label>
+        <label>Kind<select id="pc-kind"><option value="discount">Discount %</option><option value="trial">Free trial</option></select></label>
+        <label>Max uses (0 = no limit)<input id="pc-max" type="number" min="0" value="0"></label></div>
+        <div class="row three"><label>Discount %<input id="pc-pct" type="number" min="1" max="100"></label>
+        <label>Trial plan<select id="pc-tier">${ME.catalog.tiers.map((t, i) => i ? `<option value="${i}">${esc(t)}</option>` : "").join("")}</select></label>
+        <label>Trial days<input id="pc-days" type="number" min="1" max="365"></label></div>
+        <div class="row"><label>Expires (optional)<input id="pc-exp" type="date"></label><label>Note<input id="pc-note" maxlength="200"></label></div>
+        <div class="actions"><button class="btn primary" id="pc-save">Create code</button></div></div>` : ""}
+      <div class="section"><h2>Codes</h2>${table([{label: "Code", html: (r) => `<b class="mono">${esc(r.code)}</b>`},
+        {label: "Gives", html: (r) => r.kind === "discount" ? `${esc(r.percent)}% off` : `${esc(r.trialDays)} days of ${esc(ME.catalog.tiers[r.trialTier])}`},
+        {label: "Used", html: (r) => `${num(r.used)}${r.maxUses ? " / " + num(r.maxUses) : ""}`}, {label: "Expires", html: (r) => esc(r.expiresAt || "—")},
+        {label: "Status", html: (r) => r.active ? pill("Active", "ok") : pill("Off", "")}, {label: "Note", key: "note"},
+        {label: "", html: (r) => edit ? `<button class="btn small" data-pc="${esc(r.code)}" data-on="${r.active ? 0 : 1}">${r.active ? "Turn off" : "Turn on"}</button>` : ""}], d.codes)}</div>
+      <div class="section"><h2>Referrals</h2><p class="fine">Every company gets its own code (NG + 6 characters) in the app's plan screen. Rewards are set under Payment settings.</p>${table([
+        {label: "When", html: (r) => fmtDate(r.at)}, {label: "Referred by", key: "referrerName"}, {label: "New company", key: "newName"},
+        {label: "Code", html: (r) => `<span class="mono">${esc(r.code)}</span>`}, {label: "Rewarded", html: (r) => r.rewarded ? pill("Yes", "ok") : "—"}], d.referrals)}</div>`;
+    if (!edit) return;
+    $("#pc-save").onclick = async (e) => {
+      const ok = await act(e.target, () => api("POST", "/payments/codes", {code: $("#pc-code").value, kind: $("#pc-kind").value, maxUses: $("#pc-max").value,
+        percent: $("#pc-pct").value, trialTier: $("#pc-tier").value, trialDays: $("#pc-days").value, expiresAt: $("#pc-exp").value, note: $("#pc-note").value}), "Code created.");
+      if (ok) route();
+    };
+    box.querySelectorAll("[data-pc]").forEach((b) => (b.onclick = async (e) => {
+      e.stopPropagation();
+      const ok = await act(e.target, () => api("PUT", "/payments/codes/" + encodeURIComponent(b.dataset.pc), {active: b.dataset.on === "1"}), "Saved.");
+      if (ok) route();
+    }));
+  }
+
+  async function paySettings(box) {
+    const d = await api("GET", "/payments/settings");
+    const p = d.payments || {};
+    const rf = d.referral || {};
+    const edit = can("payments.settings");
+    const dis = edit ? "" : "disabled";
+    box.innerHTML = `<div class="grid two"><div class="card"><h2>UPI payment (now)</h2><p class="sub">Shown in the app when a customer asks for a plan: they pay this UPI ID, then you approve the request.</p>
+        <label>UPI ID<input id="ps-upi" value="${esc(p.upiId || "")}" placeholder="navgati@okhdfcbank" ${dis}></label>
+        <label>Payee name<input id="ps-payee" value="${esc(p.payeeName || "")}" placeholder="Watchaugs Technologies" ${dis}></label>
+        <label>Note shown to customers<textarea id="ps-ins" maxlength="300" ${dis}>${esc(p.instructions || "")}</textarea></label></div>
+      <div class="card"><h2>Razorpay (later)</h2><p class="sub">Placeholder for in-app online payment. It stays <b>off</b> until the Razorpay account, the app update and the payment-confirmation function are built.</p>
+        <div class="switch-row"><span>Online payment in the app</span><label class="switch"><input type="checkbox" disabled><span></span></label></div>
+        <label>Razorpay Key ID (public key, for later)<input id="ps-rzp" value="${esc((p.razorpay || {}).keyId || "")}" placeholder="rzp_live_…" ${dis}></label>
+        <p class="fine">Never put the Razorpay <b>secret</b> here. It will go into Secret Manager, like the Surepass key.</p></div>
+      <div class="card"><h2>Referral rewards</h2>
+        <div class="switch-row"><span>Referral programme on</span><label class="switch"><input type="checkbox" id="rf-on" ${rf.enabled ? "checked" : ""} ${dis}><span></span></label></div>
+        <div class="row three"><label>Reward plan<select id="rf-tier" ${dis}>${ME.catalog.tiers.map((t, i) => i ? `<option value="${i}" ${rf.rewardTier === i ? "selected" : ""}>${esc(t)}</option>` : "").join("")}</select></label>
+        <label>Days for the referrer<input id="rf-days" type="number" min="1" max="365" value="${esc(rf.rewardDays || 30)}" ${dis}></label>
+        <label>Days for the new company<input id="rf-new" type="number" min="0" max="365" value="${esc(rf.newUserDays ?? 30)}" ${dis}></label></div>
+        <p class="fine">A new company can enter a friend's code within 30 days of signing up, once. Both get the reward days on the reward plan (added to any time they already have).</p></div></div>
+      ${edit ? `<div class="actions"><button class="btn primary" id="ps-save">Save settings</button></div>` : ""}`;
+    if (!edit) return;
+    $("#ps-save").onclick = async (e) => {
+      const ok = await act(e.target, () => api("PUT", "/payments/settings", {upiId: $("#ps-upi").value.trim(), payeeName: $("#ps-payee").value,
+        instructions: $("#ps-ins").value, razorpayKeyId: $("#ps-rzp").value.trim(),
+        referral: {enabled: $("#rf-on").checked, rewardTier: Number($("#rf-tier").value), rewardDays: Number($("#rf-days").value), newUserDays: Number($("#rf-new").value)}}), "Saved. The app shows the new details at once.");
+      if (ok) route();
+    };
+  }
+
+  async function payRevenue(box) {
     const d = await api("GET", "/payments");
     const rev = d.revenue;
     const edit = can("payments.edit");
-    setPage(`<div class="grid">
+    box.innerHTML = `<div class="grid">
         <div class="card kpi tan"><div class="n">${money(rev.total)}</div><div class="l">Est. monthly revenue</div><div class="s">${num(rev.paying)} paying accounts</div></div>
         <div class="card kpi blue"><div class="n">${money(d.thisMonth)}</div><div class="l">Received this month</div><div class="s">${num(d.thisMonthCount)} payments</div></div>
         <div class="card kpi"><div class="n">${money(d.lifetime)}</div><div class="l">Recorded in total</div><div class="s">manual records</div></div></div>
@@ -1046,7 +1602,7 @@
       <div class="section"><h2>Payment records</h2>${table([
         {label: "Date", html: (r) => fmtDate(r.at)}, {label: "Company", key: "companyName"},
         {label: "Amount", html: (r) => `<span class="mono">${money(r.amount)}</span>`}, {label: "Plan", html: (r) => pill(r.plan || "—", "tan") + (r.appliedPlan ? " " + pill("applied", "ok") : "")},
-        {label: "Method", key: "method"}, {label: "Reference", key: "reference"}, {label: "Note", key: "note"}, {label: "By", key: "by"}], d.rows)}</div>`);
+        {label: "Method", key: "method"}, {label: "Reference", key: "reference"}, {label: "Note", key: "note"}, {label: "By", key: "by"}], d.rows)}</div>`;
     if (!edit) return;
     let who = null;
     $("#py-find").onclick = async (e) => {
@@ -1059,7 +1615,7 @@
       const ok = await act(e.target, () => api("POST", "/payments", {uid: who.uid, amount: Number($("#py-amt").value), method: $("#py-m").value,
         tier: Number($("#py-tier").value), applyPlan: $("#py-apply").checked, expiryDate: $("#py-exp").value,
         reference: $("#py-ref").value, note: $("#py-note").value}), "Payment saved.");
-      if (ok) renderPayments();
+      if (ok) route();
     };
   }
 
@@ -1121,7 +1677,7 @@
           ${uid ? `<div class="section"><button class="btn" id="vs-scan">Check this company's unchecked records (up to 10)</button></div>` : ""}</div>` : ""}
       </div>
       <div class="section"><div class="tabs">${[["review", "Needs review"], ["all", "All results"]].map(([k, l]) => `<button data-vv="${k}" class="${view === k && !uid ? "on" : ""}">${l}</button>`).join("")}
-        ${uid ? `<button class="on">This company</button>` : ""}</div>
+        ${uid ? `<span class="tab-on">This company</span>` : ""}</div>
         <div class="toolbar"><select id="vr-type"><option value="">All types</option>${types.map((t) => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join("")}</select>
         ${uid ? `<button class="btn" id="vr-all">Show all companies</button>` : ""}</div><div id="vr"><div class="empty">Loading…</div></div></div>`);
     document.querySelectorAll("[data-vv]").forEach((b) => (b.onclick = () => { sessionStorage.setItem("v-view", b.dataset.vv); location.hash = "verify"; route(); }));
@@ -1191,6 +1747,107 @@
     }
   }
 
+  // ── Trust & safety ────────────────────────────────────────────
+  const KIND_NAMES = {duplicate_gstin: "Same GSTIN on several accounts", duplicate_phone: "Same phone on several accounts",
+    duplicate_vehicle: "Same vehicle in several companies", duplicate_licence: "Same driving licence in several companies",
+    load_burst: "Burst of load posts"};
+  async function renderSafety() {
+    const tab = location.hash.split("/")[1] || "alerts";
+    setPage(`<div class="tabs">${[["alerts", "Fraud & duplicate alerts"], ["loads", "Loads waiting for approval"], ["settings", "Settings"]]
+      .map(([k, l]) => `<button data-sf="${k}" class="${k === tab ? "on" : ""}">${l}</button>`).join("")}</div><div id="sf"><div class="empty">Loading…</div></div>`);
+    document.querySelectorAll("[data-sf]").forEach((b) => (b.onclick = () => { location.hash = "safety/" + b.dataset.sf; }));
+    const box = $("#sf");
+    const edit = can("safety.edit");
+    if (tab === "alerts") {
+      const view = sessionStorage.getItem("sf-view") || "open";
+      const rows = await api("GET", "/safety/alerts?status=" + view);
+      box.innerHTML = `<div class="note">Raised automatically by the app's backend when a GSTIN, phone, vehicle or licence shows up on more than one account, or when someone posts an unusual burst of loads. Many duplicates are innocent (branches, shared drivers). Check, then resolve or ignore.</div>
+        <div class="toolbar section"><select id="sf-view">${["open", "resolved", "ignored", "all"].map((v) => `<option ${v === view ? "selected" : ""}>${v}</option>`).join("")}</select></div>` +
+        table([{label: "Last seen", html: (r) => fmtDate(r.lastAt)}, {label: "Kind", html: (r) => esc(KIND_NAMES[r.kind] || r.kind)},
+          {label: "Severity", html: (r) => pill(r.severity, r.severity === "high" ? "bad" : "warn")}, {label: "Alert", html: (r) => `<b>${esc(r.title)}</b><div class="fine">${esc(r.detail)}</div>`},
+          {label: "Companies", html: (r) => esc((r.companies.length ? r.companies : r.uids).join(", "))}, {label: "Times", key: "count"},
+          {label: "Status", html: (r) => pill(r.status, r.status === "open" ? "bad" : "")}], rows, (r) => {
+          const m = modal(`<h2>${esc(r.title)}</h2><p class="sub">${esc(KIND_NAMES[r.kind] || r.kind)} · seen ${esc(r.count)} time(s)</p>
+            <div class="note">${esc(r.detail)}</div>
+            <div class="section">${r.uids.map((u, i) => `<button class="btn small" data-co="${esc(u)}">${esc(r.companies[i] || u)}</button>`).join(" ")}</div>
+            ${r.resolution ? `<p class="fine">${esc(r.status)} by ${esc(r.resolution.by)}${r.resolution.note ? " — " + esc(r.resolution.note) : ""}</p>` : ""}
+            ${edit ? `<label>Note<input id="fa-note" maxlength="300"></label>
+              <div class="actions">${r.status !== "open" ? `<button class="btn" data-fa="open">Re-open</button>` : `<button class="btn" data-fa="ignored">Ignore (innocent)</button><button class="btn primary" data-fa="resolved">Resolved</button>`}</div>` : ""}
+            <div class="actions"><button class="btn" data-close>Close</button></div>`);
+          m.querySelectorAll("[data-co]").forEach((b) => (b.onclick = () => { closeModal(); openCompany(b.dataset.co); }));
+          m.querySelectorAll("[data-fa]").forEach((b) => (b.onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/safety/alerts/" + encodeURIComponent(r.id), {status: b.dataset.fa, note: $("#fa-note", m).value}), "Saved.");
+            if (ok) { closeModal(); route(); }
+          }));
+        });
+      $("#sf-view").onchange = () => { sessionStorage.setItem("sf-view", $("#sf-view").value); route(); };
+    } else if (tab === "loads") {
+      const rows = await api("GET", "/safety/loads");
+      box.innerHTML = `<div class="note">When “Approve loads from new posters” is on, loads from companies with few approved loads and no KYC badge wait here and stay hidden from the board until approved.</div>` +
+        table([{label: "Posted", key: "postedDate"}, {label: "Route", html: (r) => `<b>${esc(r.route)}</b>`}, {label: "Material", key: "material"},
+          {label: "Tons", key: "weightTons"}, {label: "Price", html: (r) => `<span class="mono">${money(r.targetPrice)}</span>`},
+          {label: "Poster", key: "postedBy"}, {label: "Why held", key: "reason"}], rows, (r) => {
+          const m = modal(`<h2>${esc(r.route)}</h2><p class="sub">${esc(r.postedBy)} · ${esc(r.postedDate)} · ${money(r.targetPrice)}</p>
+            ${edit ? `<div class="actions" style="justify-content:flex-start"><button class="btn primary" id="ml-ok">Approve & publish</button></div>
+              <label>Reason to reject (the poster sees it)<input id="ml-why" maxlength="200"></label>
+              <div class="actions"><button class="btn danger" id="ml-no">Reject</button></div>` : ""}
+            <div class="actions"><button class="btn" data-close>Close</button>${r.postedByUid ? `<button class="btn" id="ml-co">Poster's company</button>` : ""}</div>`);
+          if (r.postedByUid) $("#ml-co", m).onclick = () => { closeModal(); openCompany(r.postedByUid); };
+          if (!edit) return;
+          $("#ml-ok", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/safety/loads/" + encodeURIComponent(r.id), {decision: "approve"}), "Published.");
+            if (ok) { closeModal(); route(); }
+          };
+          $("#ml-no", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/safety/loads/" + encodeURIComponent(r.id), {decision: "reject", reason: $("#ml-why", m).value}), "Rejected.");
+            if (ok) { closeModal(); route(); }
+          };
+        });
+    } else {
+      const st = await api("GET", "/safety/settings");
+      const dis = edit ? "" : "disabled";
+      box.innerHTML = `<div class="card"><h2>Load board safety</h2>
+        <div class="switch-row"><span><b>Approve loads from new posters</b><div class="fine">Hold loads until a person approves them</div></span><label class="switch"><input type="checkbox" id="ms-on" ${st.newPosterApproval ? "checked" : ""} ${dis}><span></span></label></div>
+        <div class="row"><label>A poster is "new" until this many loads are approved<input id="ms-min" type="number" min="1" max="50" value="${esc(st.minApprovedLoads)}" ${dis}></label>
+        <label>Alert when one company posts more than this many loads in an hour<input id="ms-burst" type="number" min="3" max="500" value="${esc(st.burstPerHour)}" ${dis}></label></div>
+        <p class="fine">Posters with the KYC verified badge are never held.</p>
+        ${edit ? `<div class="actions"><button class="btn primary" id="ms-save">Save</button></div>` : ""}</div>`;
+      if (edit) {
+        $("#ms-save").onclick = async (e) => {
+          const ok = await act(e.target, () => api("PUT", "/safety/settings", {newPosterApproval: $("#ms-on").checked,
+            minApprovedLoads: Number($("#ms-min").value), burstPerHour: Number($("#ms-burst").value)}), "Saved.");
+          if (ok) route();
+        };
+      }
+    }
+  }
+
+  // ── App insights ──────────────────────────────────────────────
+  async function renderInsights() {
+    const days = Number(sessionStorage.getItem("in-days") || 30);
+    const d = await api("GET", "/insights?days=" + days);
+    const max = Math.max(1, ...d.activeByDay.map((x) => x.companies));
+    setPage(`<div class="toolbar"><select id="in-days">${[7, 30, 90].map((n) => `<option value="${n}" ${n === days ? "selected" : ""}>Last ${n} days</option>`).join("")}</select>
+        <span class="fine">Needs the latest app update: older apps don't report versions, usage or errors.</span></div>
+      <div class="grid">
+        <div class="card kpi"><div class="n">${num(d.activeByDay.length ? d.activeByDay[d.activeByDay.length - 1].companies : 0)}</div><div class="l">Companies active today</div></div>
+        <div class="card kpi warn"><div class="n">${num(d.inactive30)}</div><div class="l">Not seen for 30+ days</div></div>
+        <div class="card kpi ${d.errorTotal ? "bad" : ""}"><div class="n">${num(d.errorTotal)}</div><div class="l">App errors reported</div></div>
+        <div class="card kpi"><div class="n">${num(d.versions.length)}</div><div class="l">App versions in use</div></div></div>
+      <div class="section grid two">
+        <div class="card"><h2>Active companies per day</h2><div class="bars" style="margin-bottom:22px">${d.activeByDay.map((x) => `<div style="height:${Math.max(3, x.companies / max * 100)}%" title="${esc(x.day)}: ${x.companies}"><span>${days <= 30 ? esc(x.day.slice(8)) : ""}</span></div>`).join("")}</div></div>
+        <div class="card"><h2>App versions in use</h2>${d.versions.map((v) => `<div class="mix"><div class="h"><span class="mono">${esc(v.version)}</span><span class="mono">${num(v.count)}</span></div><div class="meter"><i style="width:${v.count / Math.max(1, d.companies.length) * 100}%"></i></div></div>`).join("") || `<p class="empty">No data yet.</p>`}</div></div>
+      <div class="section"><h2>Feature use</h2>${table([{label: "Feature", key: "name"}, {label: "Companies using it", html: (r) => num(r.companies)}, {label: "Times opened", html: (r) => num(r.opens)}], d.features)}
+        ${d.unused.length ? `<p class="fine">Not used in this period: ${esc(d.unused.join(", "))}</p>` : ""}</div>
+      <div class="section"><h2>Errors reported by the app</h2>${table([{label: "Day", key: "day"}, {label: "Times", key: "count"},
+        {label: "Error", html: (r) => `<b>${esc(r.message.slice(0, 140))}</b><div class="fine mono">${esc(r.where)}</div>`}, {label: "Version", key: "version"}], d.errors, (r) =>
+        modal(`<h2>App error</h2><p class="sub">${esc(r.day)} · ${esc(r.count)} times · ${esc(r.version)} ${esc(r.platform)}</p><div class="copybox">${esc(r.message)}\n\n${esc(r.stack)}</div><div class="actions"><button class="btn" data-close>Close</button></div>`))}</div>
+      <div class="section"><h2>Companies by last activity</h2>${table([{label: "Company", key: "companyName"}, {label: "App version", html: (r) => `<span class="mono">${esc(r.version)}</span>`},
+        {label: "Phone", html: (r) => esc([r.platform, r.os].filter(Boolean).join(" ") || "—")}, {label: "Last seen", html: (r) => r.lastSeenDay ? esc(r.lastSeenDay) : "—"},
+        {label: "", html: (r) => r.inactive ? pill("inactive", "warn") : ""}], d.companies.slice(0, 300), (r) => openCompany(r.uid))}</div>`);
+    $("#in-days").onchange = () => { sessionStorage.setItem("in-days", $("#in-days").value); route(); };
+  }
+
   // ── System health ─────────────────────────────────────────────
   async function renderHealth() {
     setPage(`<div class="note">Reads one record from every part of the database the app uses (about 20 reads). Use it after a deploy or a rules change.</div>
@@ -1206,10 +1863,34 @@
   }
 
   // ── sign-in ───────────────────────────────────────────────────
+  // 1) email + password (Firebase)  2) 6-digit code emailed by the server
+  // 3) the sign-in lasts 6 hours; then the console signs out by itself.
+  let signOutTimer = null;
   function showLogin(msg = "") {
     $("#shell").classList.add("hidden");
     $("#login").classList.remove("hidden");
+    $("#login-form").classList.remove("hidden");
+    $("#code-form").classList.add("hidden");
     $("#login-err").textContent = msg;
+  }
+
+  async function sendCode() {
+    $("#code-err").textContent = "";
+    try {
+      const r = await api("POST", "/signin/send-code");
+      $("#code-msg").textContent = `We emailed a 6-digit code to ${r.sentTo}. It works for 10 minutes.`;
+    } catch (e) {
+      $("#code-err").textContent = e.message;
+    }
+  }
+
+  function showCodeStep() {
+    $("#shell").classList.add("hidden");
+    $("#login").classList.remove("hidden");
+    $("#login-form").classList.add("hidden");
+    $("#code-form").classList.remove("hidden");
+    $("#code-input").value = "";
+    $("#code-input").focus();
   }
 
   $("#login-form").addEventListener("submit", async (e) => {
@@ -1227,6 +1908,23 @@
     }
   });
 
+  $("#code-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = e.submitter;
+    btn.disabled = true;
+    $("#code-err").textContent = "";
+    try {
+      await api("POST", "/signin/verify-code", {code: $("#code-input").value.trim()});
+      await enterConsole();
+    } catch (err) {
+      $("#code-err").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#code-resend").onclick = sendCode;
+  $("#code-cancel").onclick = () => firebase.auth().signOut();
+
   $("#forgot").onclick = async () => {
     const email = $("#login-email").value.trim();
     if (!email) return ($("#login-err").textContent = "Type your email first.");
@@ -1236,19 +1934,44 @@
 
   $("#logout").onclick = () => firebase.auth().signOut();
 
-  firebase.auth().onAuthStateChanged(async (user) => {
-    if (!user) { ME = null; return showLogin(); }
-    try {
-      ME = await api("GET", "/me");
-    } catch (e) {
-      await firebase.auth().signOut();
-      return showLogin(e.message);
-    }
+  async function enterConsole() {
+    ME = await api("GET", "/me");
     $("#login").classList.add("hidden");
     $("#shell").classList.remove("hidden");
     $("#me-name").textContent = ME.name || ME.email;
     $("#me-role").textContent = ME.roleLabel;
+    $("#mfa-warn").classList.toggle("hidden", ME.signinCodeOn);
+    clearTimeout(signOutTimer);
+    const left = new Date(ME.sessionEndsAt).getTime() - Date.now();
+    signOutTimer = setTimeout(async () => {
+      await firebase.auth().signOut();
+      showLogin("For safety you're signed out every 6 hours. Please sign in again.");
+    }, Math.max(1000, Math.min(left, 2147483000)));
     buildNav();
     route();
+  }
+
+  firebase.auth().onAuthStateChanged(async (user) => {
+    clearTimeout(signOutTimer);
+    if (!user) { ME = null; return showLogin($("#login-err").textContent); }
+    let st;
+    try {
+      st = await api("GET", "/signin/status");
+    } catch (e) {
+      await firebase.auth().signOut();
+      return showLogin(e.message);
+    }
+    if (st.codeRequired && !st.verified) {
+      showCodeStep();
+      return sendCode();
+    }
+    try {
+      await enterConsole();
+    } catch (e) {
+      if ($("#code-form").classList.contains("hidden")) {
+        await firebase.auth().signOut();
+        showLogin(e.message);
+      }
+    }
   });
 })();

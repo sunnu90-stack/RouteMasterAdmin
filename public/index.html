@@ -7,6 +7,7 @@
 <title>RouteMaster Admin · NavGati</title>
 <script src="/js/theme.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400,1,0&display=block" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..100,400..800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/css/app.css">
 </head>
@@ -22,12 +23,22 @@
     <p class="err" id="login-err"></p>
     <p class="fine">For NavGati staff only. Every action is recorded in the audit log.</p>
   </form>
+  <form class="login-card hidden" id="code-form" autocomplete="off">
+    <div class="brand"><span class="logo"><i></i><i></i><i></i><i></i></span><div><b>Check your email</b><small>TWO-STEP SIGN-IN</small></div></div>
+    <p id="code-msg" class="fine">We're sending a 6-digit code to your email…</p>
+    <label>Sign-in code<input id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
+    <button class="btn primary full" type="submit">Verify</button>
+    <button class="link" type="button" id="code-resend">Send a new code</button>
+    <button class="link" type="button" id="code-cancel">Use a different account</button>
+    <p class="err" id="code-err"></p>
+  </form>
 </section>
 
 <!-- Console -->
 <div id="shell" class="shell hidden">
+  <div id="mfa-warn" class="banner-warn hidden">Two-step sign-in is OFF: the Gmail sender isn't set up yet (see README, "Set up the email sender").</div>
   <aside class="side">
-    <div class="brand"><span class="logo"><i></i><i></i><i></i><i></i></span><div><b>RouteMaster ERP</b><small>MASTER CONTROL · v3</small></div></div>
+    <div class="brand"><span class="logo"><i></i><i></i><i></i><i></i></span><div><b>RouteMaster ERP</b><small>MASTER CONTROL · v4</small></div></div>
     <nav id="nav"></nav>
     <div class="me">
       <div id="me-name"></div>

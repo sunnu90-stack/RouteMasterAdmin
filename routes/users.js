@@ -9,6 +9,7 @@ const {profileView} = require("../lib/mask");
 const {str, int, oneOf, iso, bad, notFound} = require("../lib/http");
 const {FEATURE_KEYS, TIERS, USER_ROLES, ADD_ON_IDS, monthlyValue} =
   require("../lib/catalog");
+const {planDate} = require("../lib/dates");
 
 const r = express.Router();
 const SAFE_UID = /^[A-Za-z0-9_-]{6,128}$/;
@@ -93,7 +94,7 @@ r.get("/", allow("users.view"), async (req, res) => {
       tierName: TIERS[sub.tier] || TIERS[0],
       addOns: Array.isArray(sub.addOns) ? sub.addOns : [],
       monthly: monthlyValue(sub),
-      expiryDate: sub.expiryDate || "",
+      expiryDate: planDate(sub.expiryDate),
       status: c.status || "active",
       featuresOff: Object.entries(c.features || {})
           .filter(([, v]) => v === false).map(([k]) => k),
@@ -154,7 +155,7 @@ r.get("/:uid", allow("users.view"), async (req, res) => {
     profile: profileView(u.data(), showPii),
     role: USER_ROLES[u.get("role")] || "",
     subscription: {tier: sub.tier || 0, tierName: TIERS[sub.tier] || TIERS[0],
-      expiryDate: sub.expiryDate || "", tripsUsedThisMonth: sub.tripsUsedThisMonth || 0,
+      expiryDate: planDate(sub.expiryDate), tripsUsedThisMonth: sub.tripsUsedThisMonth || 0,
       addOns: Array.isArray(sub.addOns) ? sub.addOns : [],
       extraUsers: sub.extraUsers || 0, extraVehicleBlocks: sub.extraVehicleBlocks || 0,
       monthly: monthlyValue(sub)},
@@ -165,6 +166,7 @@ r.get("/:uid", allow("users.view"), async (req, res) => {
     consents: consents.docs.map((d) => ({version: d.id,
       purposes: d.get("purposes") || {}, grantedAt: iso(d.get("grantedAt"))})),
     auth: authInfo,
+    appInfo: u.get("appInfo") || null,
   });
 });
 
@@ -175,10 +177,8 @@ r.put("/:uid/plan", allow("users.edit"), async (req, res) => {
   const b = req.body || {};
   const tier = int(b.tier, {min: 0, max: 3, def: -1});
   if (tier < 0) throw bad("Choose a plan.");
-  const expiryDate = str(b.expiryDate, 10);
-  if (expiryDate && !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
-    throw bad("Expiry date must look like 2027-03-31.");
-  }
+  const expiryDate = planDate(b.expiryDate);
+  if (str(b.expiryDate, 12) && !expiryDate) throw bad("Expiry date must look like 2027-03-31.");
   const ref = db.collection("users").doc(uid);
   const snap = await ref.get();
   if (!snap.exists) throw notFound("Account not found.");
@@ -239,6 +239,40 @@ r.post("/:uid/delete", allow("account.delete"), async (req, res) => {
     }, {merge: true}).catch(() => {});
   }
   await audit(req, "user_account_deleted", {uid, requestId});
+  res.json({ok: true});
+});
+
+// ── Company team members (staff logins a fleet owner added in the app's
+// Operations hub: users/{uid}/staff/{phone10} + staffInvites/{phone10}) ──
+r.get("/:uid/team", allow("users.view"), async (req, res) => {
+  const uid = checkUid(req.params.uid);
+  const snap = await db.collection("users").doc(uid).collection("staff").limit(200).get();
+  const showPii = can(req.staff.role, "users.pii");
+  res.json(snap.docs.map((d) => {
+    const x = d.data();
+    return {id: d.id, name: x.name || "", phone: showPii ? (x.phone10 || d.id) : "••••" + String(x.phone10 || d.id).slice(-4),
+      role: x.role || "viewer", status: x.status || "invited", joined: !!x.memberUid,
+      invitedAt: iso(x.invitedAt), removedAt: iso(x.removedAt)};
+  }));
+});
+
+r.put("/:uid/team/:member", allow("team.edit"), async (req, res) => {
+  const uid = checkUid(req.params.uid);
+  const p10 = String(req.params.member || "").replace(/\D/g, "").slice(-10);
+  if (p10.length !== 10) throw bad("Invalid team member.");
+  if ((req.body || {}).action !== "remove") throw bad("Only removal is supported.");
+  const ref = db.collection("users").doc(uid).collection("staff").doc(p10);
+  const s = await ref.get();
+  if (!s.exists) throw notFound("Team member not found.");
+  const inv = await db.collection("staffInvites").doc(p10).get();
+  if (inv.exists && inv.get("ownerUid") === uid) await inv.ref.delete();
+  const memberUid = s.get("memberUid");
+  if (memberUid) {
+    await admin.auth().setCustomUserClaims(memberUid, null);
+    await admin.auth().revokeRefreshTokens(memberUid);
+  }
+  await ref.set({status: "removed", removedAt: FieldValue.serverTimestamp(), removedBy: req.staff.email}, {merge: true});
+  await audit(req, "team_member_removed", {uid, member: "••••" + p10.slice(-4), memberUid: memberUid || ""});
   res.json({ok: true});
 });
 

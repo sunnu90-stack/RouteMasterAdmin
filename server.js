@@ -5,7 +5,7 @@ const express = require("express");
 const helmet = require("helmet");
 const compression = require("compression");
 const morgan = require("morgan");
-const {requireStaff} = require("./lib/auth");
+const {requireStaff, requireCode} = require("./lib/auth");
 const {HttpError} = require("./lib/http");
 
 const app = express();
@@ -13,6 +13,8 @@ app.set("trust proxy", true);
 app.disable("x-powered-by");
 app.use(helmet({contentSecurityPolicy: false}));
 app.use(compression());
+// Promo pictures are sent as base64 (up to 3 MB → ~4 MB of text).
+app.use("/api/broadcasts/media", express.json({limit: "5mb"}));
 app.use(express.json({limit: "200kb"}));
 app.use(morgan(":method :url :status :response-time ms"));
 
@@ -32,7 +34,11 @@ app.use((req, res, next) => {
   next();
 });
 
-app.get("/healthz", (_req, res) => res.json({ok: true}));
+app.get(["/healthz", "/health"], (_req, res) => res.json({ok: true}));
+
+// Scheduled-broadcast timer (Cloud Tasks). Not a staff sign-in: the call
+// must carry a token signed by this service's own account (lib/tasks.js).
+app.use("/api/tasks", require("./routes/broadcasts").timer);
 
 const api = express.Router();
 api.use(requireStaff);
@@ -40,6 +46,8 @@ api.use((_req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
 });
+api.use("/signin", require("./routes/signin"));
+api.use(requireCode);
 api.use("/", require("./routes/session"));
 api.use("/dashboard", require("./routes/dashboard"));
 api.use("/control", require("./routes/control"));
@@ -55,6 +63,9 @@ api.use("/network", require("./routes/network"));
 api.use("/payments", require("./routes/payments"));
 api.use("/verify", require("./routes/verify"));
 api.use("/health", require("./routes/health"));
+api.use("/notes", require("./routes/notes"));
+api.use("/safety", require("./routes/safety"));
+api.use("/insights", require("./routes/insights"));
 app.use("/api", api);
 
 app.use((_req, _res, next) => next(new HttpError(404, "Not found")));
@@ -65,6 +76,7 @@ app.use((err, req, res, _next) => {
   if (status >= 500) console.error(req.method, req.originalUrl, err);
   res.status(status).json({
     error: status >= 500 ? "Something went wrong. Please try again." : err.message,
+    ...(status < 500 && err.extra ? err.extra : {}),
   });
 });
 

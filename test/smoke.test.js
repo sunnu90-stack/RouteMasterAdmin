@@ -101,7 +101,7 @@ function seed() {
   ok(await call("boss", "POST", "/api/broadcasts", {title: "Hello", body: "Test"}), "broadcast");
   assert.strictEqual(sent.length, 1);
   r = await call("mgr", "GET", "/api/broadcasts"); ok(r, "broadcast list");
-  assert.strictEqual(r.body[0].pushStatus, "sent");
+  assert.strictEqual(r.body[0].status, "sent"); assert.strictEqual(r.body[0].push, "sent");
 
   // users
   r = await call("mgr", "GET", "/api/users?q=alpha"); ok(r, "users");

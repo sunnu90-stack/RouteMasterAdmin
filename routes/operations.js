@@ -1,5 +1,6 @@
 // Day-to-day operations: load board, complaints, KredX, party trust.
 const express = require("express");
+const {syncReputation} = require("../lib/reputation");
 const {db, FieldValue} = require("../lib/firebase");
 const {allow} = require("../lib/auth");
 const {audit} = require("../lib/audit");
@@ -199,8 +200,10 @@ r.put("/complaints/:id", allow("ops.edit"), async (req, res) => {
         if (!d.exists) throw notFound("Driver not found.");
         const upd = applyPoints(d.data(), points, reason);
         tx.update(dref, {...upd, updatedAt: FieldValue.serverTimestamp()});
-        applied = {target: path, ...upd, violations: upd.violations.length};
+        applied = {target: path, ...upd, violations: upd.violations.length, _driver: {...d.data(), ...upd}};
       });
+      await syncReputation(applied._driver);
+      delete applied._driver;
     } else if (type === "consignor" && c.targetName) {
       const owner = c.targetId || "global";
       const pref = db.collection("partyTrust").doc(`${owner}_${String(c.targetName).replace(/[^a-zA-Z0-9]/g, "_")}`);
