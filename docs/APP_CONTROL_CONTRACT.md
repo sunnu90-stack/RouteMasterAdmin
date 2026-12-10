@@ -120,3 +120,29 @@ Callables: `driverTrips` (driver's active trips from their owner, matched by the
 | Storage `promos/*` | console (JPG/PNG/WebP ≤ 1 MB, GIF ≤ 3 MB) | app, phone tray (download-token link) |
 
 `design` = `{bg, fg, accent: "#RRGGBB", icon, tb, ti, tu, bb, bi, bu}` (title / body bold, italic, underline). `action` = `{kind, label, loadId?, url?}`; kinds: loadBoard, load, plans, codes, khata, documents, drivers, gpsHub, kredx, profile, inbox, url. Push data carries `action`, `loadId`, `url`, `broadcastId`. Notifications NavGati sends itself open by type (plan / upgrade / referral → plans, trip_stage → Khata, load_rejected → Post load). Web links show a "You are leaving NavGati" notice before opening.
+
+## Added in v4.3 (notification gallery, smaller uploads)
+
+- **Notification gallery** (console → App → Notification gallery, permission
+  `broadcast.view`): every message NavGati sends, drawn the way phones show it
+  (phone tray, in-app banner / inbox row, opened card, pop-up, GPS hub row,
+  announcement bar, update box, maintenance screen). Texts come from
+  `lib/notices.js` (`GET /api/broadcasts/catalog`, no database reads). Keep
+  them in step with the code that sends each message (listed at the top of
+  that file). Broadcast types have "Start a broadcast like this", which fills
+  in the Broadcasts form.
+- **Promo pictures are made smaller in the browser** before upload: longest
+  side 1280 px, JPEG quality 82 (GIFs unchanged). Every phone that gets the
+  push downloads the picture, so this cuts users' data and Storage download
+  cost. Storage objects keep `Cache-Control: public, max-age=31536000`, so a
+  phone downloads a picture once even when the pop-up shows many times.
+- **App (patch on 5.0.4+9):** document photos are taken at most 1600 px /
+  JPEG 75 (was 2048 px / 95, or full camera size); pictures picked as files
+  are re-saved the same way before OCR, AI reading or upload
+  (`lib/src/slim_upload.dart`); trip proof photos 1280 px / 40.
+  GPS alert and daily-report pushes now open the GPS & Operations hub.
+- **OTP:** test builds (`flutter run`) are signed with the release key, so
+  every copy of the app has the same fingerprint. If Firebase still rejects
+  the app, the OTP error shows `Ref: <code> · app key SHA-256 xx:xx…xx` so
+  the missing fingerprint can be spotted. One automatic retry uses Firebase's
+  browser check (reCAPTCHA) when Play Integrity fails.

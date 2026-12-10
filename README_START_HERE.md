@@ -244,3 +244,12 @@ Dockerfile, cloudbuild.yaml    Cloud Run image (cloudbuild is optional)
 - Full phone/email/licence numbers are shown only to super admins. Bank account, PAN and Aadhaar numbers are never shown in full.
 - Trip corrections need a written reason; the old and new values go into the audit log.
 - The audit log is kept for 3 years by the app's nightly clean-up job.
+
+
+## v4.3 (11 Dec 2026): Notification gallery and smaller uploads
+
+- New page **App → Notification gallery**: a preview of every notification,
+  broadcast, alert and app message NavGati sends, in the phone tray and inside
+  the app. Nothing is sent from this page.
+- Promo pictures are made smaller automatically before they are uploaded.
+- Deploy: run `D:\Work\RouteMaster\v4_scripts\11_v43_console_deploy.bat`.

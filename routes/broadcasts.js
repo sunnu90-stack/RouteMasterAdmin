@@ -21,6 +21,7 @@ const {BROADCAST_AUDIENCES, BROADCAST_TYPES, BROADCAST_ICONS, BROADCAST_ACTIONS,
 const {notifyUsers, pushData} = require("../lib/notify");
 const tasks = require("../lib/tasks");
 const media = require("../lib/media");
+const {NOTICE_CATALOG, NOTICE_GROUPS} = require("../lib/notices");
 
 const TOPICS = ["all_users", "paid_tier"];
 const SAFE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -223,6 +224,17 @@ r.get("/meta", allow("broadcast.view"), async (_req, res) => {
       });
   res.json({icons: BROADCAST_ICONS, actions: BROADCAST_ACTIONS, looks: TYPE_LOOK, loads,
     limits: {imageBytes: 1024 * 1024, gifBytes: 3 * 1024 * 1024, minLeadMinutes: MIN_LEAD_MS / 60e3, maxDaysAhead: 180}});
+});
+
+// Every kind of message NavGati sends, for the Notification gallery.
+// Built from fixed texts: no database reads.
+r.get("/catalog", allow("broadcast.view"), (_req, res) => {
+  const extra = {postLoad: "Post a load (the rejected load)"};
+  const actionName = (k) => (BROADCAST_ACTIONS.find((a) => a.key === k) || {name: extra[k] || k || "Nothing"}).name;
+  res.json({groups: NOTICE_GROUPS, items: NOTICE_CATALOG.map((n) => ({...n,
+    // The app styles every non-broadcast message with the "info" look.
+    design: n.kind === "notice" ? {...(TYPE_LOOK[n.type] || TYPE_LOOK.info), tb: true} : null,
+    tapOpens: n.action ? actionName(n.action.kind) : ""}))});
 });
 
 // Every company, for the tick-box list (one read per company; ≤ 5,000).

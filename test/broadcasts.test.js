@@ -51,6 +51,22 @@ const JPG = (bytes) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buf
   assert.strictEqual(r.body[0].phone4, "3210"); assert.strictEqual(r.body[0].state, "Gujarat");
   assert.strictEqual((await call("mgr", "GET", "/api/broadcasts/companies")).status, 403, "view-only role can't pick");
 
+  // ── notification gallery: every message type, no database reads ──
+  r = await call("mgr", "GET", "/api/broadcasts/catalog"); ok(r, "catalog");
+  const keys = r.body.items.map((n) => n.key);
+  for (const k of ["bc_info", "bc_promo", "bc_warning", "bc_update", "upgrade_approved", "upgrade_rejected", "plan_renewal",
+    "plan_expired", "referral_reward", "load_rejected", "trip_stage", "gps_sos", "daily_report", "announcement_info",
+    "update_required", "update_available", "maintenance", "account_hold", "otp_arrived"]) assert(keys.includes(k), "catalog has " + k);
+  assert.strictEqual(new Set(keys).size, keys.length, "catalog keys are unique");
+  for (const n of r.body.items) {
+    assert(r.body.groups.includes(n.group), "known group " + n.key);
+    assert(n.name && n.from && n.when && n.who && Array.isArray(n.channels) && n.channels.length, "described " + n.key);
+    if (n.kind === "notice") assert(/^#[0-9A-F]{6}$/i.test(n.design.bg) && n.design.icon, "has a look " + n.key);
+  }
+  assert.strictEqual(r.body.items.find((n) => n.key === "trip_stage").design.bg, "#FFFFFF", "system messages use the info look");
+  assert.strictEqual(r.body.items.find((n) => n.key === "bc_promo").tapOpens, "Plans & offers");
+  assert.strictEqual((await call(null, "GET", "/api/broadcasts/catalog")).status, 401, "staff only");
+
   // ── pictures ──
   r = await call("pm1", "POST", "/api/broadcasts/media", {b64: PNG}); ok(r, "png");
   const pic = r.body; assert(pic.url.includes("/o/promos%2F") && pic.kind === "image");

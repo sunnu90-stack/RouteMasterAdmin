@@ -134,6 +134,7 @@
     {group: "App"},
     {id: "control", title: "App control", perm: "control.view", render: renderControl},
     {id: "broadcasts", title: "Broadcasts", perm: "broadcast.view", render: renderBroadcasts},
+    {id: "notices", title: "Notification gallery", perm: "broadcast.view", render: renderNoticeGallery},
     {group: "Business"},
     {id: "companies", title: "Companies & plans", perm: "users.view", render: renderCompanies},
     {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments, badge: "pay"},
@@ -346,6 +347,27 @@
   // ── Broadcasts: designer, tick-box audience, tap target, pop-ups,
   //    send now / schedule, filtered list with edit ──────────────
   const BC = {meta: null, companies: null, picked: new Set(), media: null};
+  const kb = (n) => n >= 1024 * 1024 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+  // Promo pictures: longest side at most 1280 px, saved as JPEG (quality 82).
+  // About 100–250 KB instead of 1–5 MB. GIFs are kept as they are (resizing
+  // would lose the animation). Returns null when the original is already
+  // smaller.
+  async function shrinkPicture(file) {
+    if (file.type === "image/gif" || !/^image\/(jpeg|png|webp)$/.test(file.type)) return null;
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * scale);
+    const h = Math.round(bmp.height * scale);
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const g = c.getContext("2d");
+    g.fillStyle = "#FFFFFF"; // transparent PNG areas become white, not black
+    g.fillRect(0, 0, w, h);
+    g.drawImage(bmp, 0, 0, w, h);
+    if (bmp.close) bmp.close();
+    const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.82));
+    return blob && blob.size < file.size ? {blob, w, h} : null;
+  }
   const ICON = (name, size = 20) => `<span class="msi" style="font-size:${size}px">${esc(name)}</span>`;
   const txtStyle = (b, i, u) => `font-weight:${b ? 800 : 500};font-style:${i ? "italic" : "normal"};text-decoration:${u ? "underline" : "none"}`;
   const pad = (n) => String(n).padStart(2, "0");
@@ -356,29 +378,35 @@
   const typePill = (t) => pill(t || "info", {warning: "bad", promo: "tan", update: "info"}[t] || "");
   const actionName = (a) => !a || !a.kind ? "Nothing" : ((BC.meta && BC.meta.actions.find((x) => x.key === a.kind)) || {name: a.kind}).name;
 
-  // The two looks the phone shows: collapsed (banner / inbox row) and
-  // expanded (opened card / launch pop-up).
-  function bcPreviewHtml(m) {
+  // The looks the phone shows: collapsed (banner / inbox row), expanded
+  // (opened card / launch pop-up) and the phone's own notification tray.
+  const urlHost = (m) => m.action && m.action.kind === "url" ? (() => { try { return new URL(m.action.url).hostname; } catch (e) { return ""; } })() : "";
+  function bcCollapsed(m, title) {
     const d = m.design;
-    const host = m.action && m.action.kind === "url" ? (() => { try { return new URL(m.action.url).hostname; } catch (e) { return ""; } })() : "";
-    const collapsed = `<div class="bcp-c" style="background:${d.bg};color:${d.fg}">
+    return `<div class="bcp-c" style="background:${d.bg};color:${d.fg}">
         <span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 18)}</span>
-        <div class="bcp-tx"><div style="${txtStyle(d.tb, d.ti, d.tu)}">${esc(m.title || "Title")}</div>
+        <div class="bcp-tx"><div style="${txtStyle(d.tb, d.ti, d.tu)}">${esc(title || m.title || "Title")}</div>
         <div class="bcp-one" style="${txtStyle(d.bb, d.bi, d.bu)}">${esc(m.body || "Message")}</div></div>
         ${m.media ? `<img class="bcp-thumb" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
-    const expanded = `<div class="bcp-e" style="background:${d.bg};color:${d.fg}">
+  }
+  function bcExpanded(m, title) {
+    const d = m.design;
+    const host = urlHost(m);
+    return `<div class="bcp-e" style="background:${d.bg};color:${d.fg}">
         ${m.media ? `<img class="bcp-img" alt="" src="${esc(m.media.url)}">` : ""}
         <div class="bcp-eh"><span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 20)}</span>
-        <div style="${txtStyle(d.tb, d.ti, d.tu)};font-size:16px">${esc(m.title || "Title")}</div></div>
+        <div style="${txtStyle(d.tb, d.ti, d.tu)};font-size:16px">${esc(title || m.title || "Title")}</div></div>
         <div style="${txtStyle(d.bb, d.bi, d.bu)};white-space:pre-wrap;margin-top:6px">${esc(m.body || "Message")}</div>
         <div class="bcp-btns">${m.popup ? `<span class="bcp-btn ghost" style="color:${d.fg}">Close</span>` : ""}
         ${m.action && m.action.kind ? `<span class="bcp-btn" style="background:${d.accent}">${esc(m.action.label || "Open")}</span>` : ""}</div>
         ${host ? `<div class="fine" style="color:${d.fg};opacity:.7;margin-top:6px">Opens ${esc(host)} after the user confirms leaving NavGati</div>` : ""}</div>`;
-    const tray = `<div class="bcp-tray"><b>NavGati</b> · now<div><b>${esc(m.title || "Title")}</b></div><div>${esc(m.body || "Message")}</div>
+  }
+  const bcTray = (m) => `<div class="bcp-tray"><b>NavGati</b> · now<div><b>${esc(m.title || "Title")}</b></div><div>${esc(m.body || "Message")}</div>
         ${m.media ? `<img class="bcp-trayimg" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
-    return `<h3 class="bcp-h">Collapsed · in-app banner & inbox row</h3>${collapsed}
-      <h3 class="bcp-h">Expanded · opened card${m.popup ? " & launch pop-up" : ""}</h3>${expanded}
-      <h3 class="bcp-h">Phone notification tray (plain) · expanded</h3>${tray}
+  function bcPreviewHtml(m) {
+    return `<h3 class="bcp-h">Collapsed · in-app banner & inbox row</h3>${bcCollapsed(m)}
+      <h3 class="bcp-h">Expanded · opened card${m.popup ? " & launch pop-up" : ""}</h3>${bcExpanded(m)}
+      <h3 class="bcp-h">Phone notification tray (plain) · expanded</h3>${bcTray(m)}
       <p class="fine">The phone's own tray shows plain text and the picture; the design shows inside the app. Android shows a small thumbnail until the user pulls the notification down. Wide pictures (about 2:1, e.g. 1024×512) look best there.</p>
       <p class="fine">Tap opens: <b>${esc(actionName(m.action))}</b>${m.action && m.action.loadLabel ? " · " + esc(m.action.loadLabel) : ""}${m.popup ? ` · Launch pop-up ${esc(m.popup.perDay)}× a day${m.popup.endDate ? " until " + esc(m.popup.endDate) : " until stopped"}` : ""}</p>`;
   }
@@ -400,7 +428,7 @@
         <div class="row"><label>Background<input type="color" id="bc-bg"></label><label>Text colour<input type="color" id="bc-fg"></label>
           <label>Accent (icon & button)<input type="color" id="bc-ac"></label></div>
         <div id="bc-promo" class="hidden section card"><h3>Promo picture</h3>
-          <p class="fine">JPG, PNG or WebP up to 1 MB · GIF up to 3 MB. Shown in the expanded card, the pop-up and the phone tray.</p>
+          <p class="fine">JPG, PNG or WebP (made smaller automatically to at most 1280 px, about 100–250 KB) · GIF up to 3 MB, kept as it is. Shown in the expanded card, the pop-up and the phone tray. Every phone that gets the push downloads the picture, so smaller pictures save data and cost.</p>
           <div class="actions" style="justify-content:flex-start"><input type="file" id="bc-file" accept="image/jpeg,image/png,image/webp,image/gif" style="width:auto"><button class="btn small hidden" id="bc-unpic">Remove picture</button></div>
           <h3 style="margin-top:12px">Launch pop-up</h3>
           <label class="chk"><input type="checkbox" id="bc-pop"> Show as a pop-up when the app opens</label>
@@ -502,10 +530,21 @@
     $("#bc-file").onchange = async (e) => {
       const f = e.target.files[0];
       if (!f) return;
-      const max = f.type === "image/gif" ? meta.limits.gifBytes : meta.limits.imageBytes;
-      if (f.size > max) { e.target.value = ""; return toast(f.type === "image/gif" ? "GIFs can be up to 3 MB." : "Pictures can be up to 1 MB.", true); }
-      const b64 = await new Promise((ok, no) => { const rd = new FileReader(); rd.onload = () => ok(String(rd.result).split(",")[1]); rd.onerror = no; rd.readAsDataURL(f); });
-      const r = await act(e.target, () => api("POST", "/broadcasts/media", {b64}), "Picture uploaded.");
+      if (f.type === "image/gif" ? f.size > meta.limits.gifBytes : f.size > 20 * 1024 * 1024) {
+        e.target.value = "";
+        return toast(f.type === "image/gif" ? "GIFs can be up to 3 MB." : "That picture is too large (over 20 MB).", true);
+      }
+      // Every phone that gets the push downloads this picture, so it is made
+      // smaller first (saves users' data and NavGati's storage bill).
+      const slim = await shrinkPicture(f).catch(() => null);
+      const blob = slim ? slim.blob : f;
+      if (blob.size > (f.type === "image/gif" ? meta.limits.gifBytes : meta.limits.imageBytes)) {
+        e.target.value = "";
+        return toast(f.type === "image/gif" ? "GIFs can be up to 3 MB." : "Pictures can be up to 1 MB, even after making them smaller.", true);
+      }
+      const b64 = await new Promise((ok, no) => { const rd = new FileReader(); rd.onload = () => ok(String(rd.result).split(",")[1]); rd.onerror = no; rd.readAsDataURL(blob); });
+      const r = await act(e.target, () => api("POST", "/broadcasts/media", {b64}),
+          slim ? `Picture uploaded (made smaller: ${kb(f.size)} → ${kb(blob.size)}).` : `Picture uploaded (${kb(blob.size)}).`);
       if (r) { BC.media = {url: r.url, kind: r.kind}; $("#bc-unpic").classList.remove("hidden"); drawPreview(); } else e.target.value = "";
     };
     $("#bc-unpic").onclick = () => { BC.media = null; $("#bc-file").value = ""; $("#bc-unpic").classList.add("hidden"); drawPreview(); };
@@ -594,6 +633,17 @@
       renderBroadcasts();
     };
     drawType();
+    // Started from the Notification gallery ("Start a broadcast like this").
+    const start = (() => { try { return JSON.parse(sessionStorage.getItem("bc-start") || "null"); } catch (e) { return null; } })();
+    sessionStorage.removeItem("bc-start");
+    if (start) {
+      if (ME.catalog.broadcastTypes.includes(start.type)) { $("#bc-type").value = start.type; drawType(); }
+      $("#bc-title").value = start.title || "";
+      $("#bc-body").value = start.body || "";
+      if (meta.actions.some((a) => a.key === start.act)) $("#bc-act").value = start.act;
+      $("#bc-actlabel").value = start.label || "";
+      toast("Sample filled in. Change the wording before sending.");
+    }
     drawPop();
     drawAct();
     drawExtra();
@@ -625,6 +675,90 @@
       const x = await act(e.target, () => api("PUT", `/broadcasts/scheduled/${encodeURIComponent(r.id)}`, {action: "cancel"}));
       if (x) done("Cancelled.");
     };
+  }
+
+  // ── Notification gallery ──────────────────────────────────────
+  // Every kind of message NavGati sends, drawn the way phones show it.
+  // Preview only (nothing is sent) and no database reads.
+  const NG = {data: null};
+  function ngPhone(inner, cls = "") { return `<div class="ng-phone ${cls}">${inner}</div>`; }
+  function ngViews(n, view) {
+    const tray = view !== "app";
+    const inApp = view !== "tray";
+    const out = [];
+    if (n.kind === "notice") {
+      const m = {...n, design: n.design};
+      if (tray && n.channels.includes("Push")) out.push(["Phone tray", bcTray(m)]);
+      if (inApp && (n.channels.includes("In-app banner") || n.channels.includes("Inbox"))) {
+        out.push([n.channels.includes("In-app banner") ? "In-app banner & inbox row" : "Inbox row", bcCollapsed(m, n.inboxTitle)]);
+      }
+      if (inApp) out.push([n.popup ? "Opened card & launch pop-up" : "Opened card", bcExpanded(m, n.inboxTitle)]);
+    } else if (n.kind === "alert") {
+      if (tray && n.channels.includes("Push")) out.push(["Phone tray", bcTray(n)]);
+      if (inApp) {
+        const sev = {high: ["Serious", "bad"], medium: ["Medium", "tan"], info: ["Info", "info"]}[n.severity] || ["", ""];
+        out.push(["GPS hub list", `<div class="ng-alert ng-${esc(n.severity)}"><div><b>${esc(n.name)}</b> ${pill(sev[0], sev[1])}</div>
+          <div>${esc(n.body)}</div><div class="fine">just now · Acknowledge</div></div>`]);
+      }
+    } else if (n.kind === "local") {
+      if (tray) out.push(["Phone tray", bcTray(n)]);
+    } else if (inApp) {
+      if (n.kind === "bar") {
+        const warn = n.level === "warning";
+        out.push(["Home screen bar", `<div class="ng-bar ${warn ? "warn" : ""}">${ICON(warn ? "warning" : "campaign", 18)}<span>${esc(n.title)} — ${esc(n.body)}</span></div>`]);
+      } else if (n.kind === "dialog") {
+        out.push(["Blocking box", ngPhone(`<div class="ng-dialog"><b>${esc(n.title)}</b><p>${esc(n.body)}</p><div class="ng-dbtn"><span>${esc(n.button)}</span></div></div>`, "dim")]);
+      } else if (n.kind === "snack") {
+        out.push(["Bottom of the screen", ngPhone(`<div class="ng-snack"><span>${esc(n.body)}</span><b>${esc(n.button)}</b></div>`, "low")]);
+      } else if (n.kind === "screen") {
+        out.push(["Full screen", ngPhone(`<div class="ng-screen">${ICON(n.icon || "build_circle", 44)}<b>${esc(n.title)}</b><p>${esc(n.body)}</p></div>`, "dark")]);
+      }
+    }
+    return out;
+  }
+  async function renderNoticeGallery() {
+    if (!NG.data) NG.data = await api("GET", "/broadcasts/catalog");
+    const {groups, items} = NG.data;
+    const send = can("broadcast.send");
+    setPage(`<p class="sub">Every message NavGati sends, shown the way phones display it: the phone's notification tray, inside the app, or both.
+        Sample wording; real messages fill in the company, vehicle, plan and dates. Nothing here is sent.</p>
+      <div class="toolbar"><input id="ng-q" placeholder="Search messages">
+        <select id="ng-g"><option value="">All groups</option>${groups.map((g) => `<option>${esc(g)}</option>`).join("")}</select>
+        <select id="ng-v"><option value="all">Tray and in-app</option><option value="tray">Phone tray only</option><option value="app">In the app only</option></select></div>
+      <p class="fine" id="ng-n"></p><div id="ng-list"></div>`);
+    const draw = () => {
+      const q = $("#ng-q").value.trim().toLowerCase();
+      const g = $("#ng-g").value;
+      const v = $("#ng-v").value;
+      const shown = items.filter((n) => (!g || n.group === g) &&
+        (!q || `${n.name} ${n.title} ${n.body} ${n.from} ${n.when}`.toLowerCase().includes(q)));
+      $("#ng-n").textContent = `${shown.length} of ${items.length} message types`;
+      let html = "";
+      for (const grp of groups) {
+        const list = shown.filter((n) => n.group === grp);
+        if (!list.length) continue;
+        html += `<h2 class="ng-gh">${esc(grp)}</h2><div class="ng-grid">` + list.map((n) => {
+          const views = ngViews(n, v);
+          return `<div class="card ng-card"><div class="ng-head"><b>${esc(n.name)}</b>
+              ${n.channels.map((c) => pill(c, "info")).join(" ")}</div>
+            <dl class="ng-meta"><dt>Sent by</dt><dd>${esc(n.from)}</dd><dt>When</dt><dd>${esc(n.when)}</dd>
+              <dt>Who gets it</dt><dd>${esc(n.who)}</dd>${n.tapOpens ? `<dt>Tap opens</dt><dd>${esc(n.tapOpens)}</dd>` : ""}
+              ${n.popup ? `<dt>Pop-up</dt><dd>${esc(n.popup.perDay)}× a day per user (set when sending)</dd>` : ""}</dl>
+            ${views.length ? views.map(([label, h]) => `<h3 class="bcp-h">${esc(label)}</h3>${h}`).join("") : `<p class="fine">Not shown in this view.</p>`}
+            ${n.media && n.media.sample ? `<p class="fine">Sample picture. Real promo pictures are made smaller before upload (see Broadcasts).</p>` : ""}
+            ${send && n.editable ? `<div class="actions"><button class="btn small primary" data-use="${esc(n.key)}">Start a broadcast like this</button></div>` : ""}</div>`;
+        }).join("") + `</div>`;
+      }
+      $("#ng-list").innerHTML = html || `<div class="empty">No messages match.</div>`;
+      document.querySelectorAll("[data-use]").forEach((b) => (b.onclick = () => {
+        const n = items.find((x) => x.key === b.dataset.use);
+        sessionStorage.setItem("bc-start", JSON.stringify({type: n.type, title: n.title, body: n.body,
+          act: (n.action && n.action.kind) || "", label: (n.action && n.action.label) || ""}));
+        location.hash = "broadcasts";
+      }));
+    };
+    ["#ng-q", "#ng-g", "#ng-v"].forEach((s) => ($(s).oninput = $(s).onchange = draw));
+    draw();
   }
 
   // ── Companies ─────────────────────────────────────────────────
