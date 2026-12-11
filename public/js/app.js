@@ -380,6 +380,9 @@
 
   // The looks the phone shows: collapsed (banner / inbox row), expanded
   // (opened card / launch pop-up) and the phone's own notification tray.
+  // The picture as just chosen on this computer (shows at once, GIFs animate),
+  // else the uploaded copy.
+  const picUrl = (m) => (m.media && (m.media.localUrl || m.media.url)) || "";
   const urlHost = (m) => m.action && m.action.kind === "url" ? (() => { try { return new URL(m.action.url).hostname; } catch (e) { return ""; } })() : "";
   function bcCollapsed(m, title) {
     const d = m.design;
@@ -387,13 +390,13 @@
         <span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 18)}</span>
         <div class="bcp-tx"><div style="${txtStyle(d.tb, d.ti, d.tu)}">${esc(title || m.title || "Title")}</div>
         <div class="bcp-one" style="${txtStyle(d.bb, d.bi, d.bu)}">${esc(m.body || "Message")}</div></div>
-        ${m.media ? `<img class="bcp-thumb" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
+        ${m.media ? `<img class="bcp-thumb" alt="" src="${esc(picUrl(m))}">` : ""}</div>`;
   }
   function bcExpanded(m, title) {
     const d = m.design;
     const host = urlHost(m);
     return `<div class="bcp-e" style="background:${d.bg};color:${d.fg}">
-        ${m.media ? `<img class="bcp-img" alt="" src="${esc(m.media.url)}">` : ""}
+        ${m.media ? `<img class="bcp-img" alt="" src="${esc(picUrl(m))}">` : ""}
         <div class="bcp-eh"><span class="bcp-ic" style="background:${d.accent}">${ICON(d.icon, 20)}</span>
         <div style="${txtStyle(d.tb, d.ti, d.tu)};font-size:16px">${esc(title || m.title || "Title")}</div></div>
         <div style="${txtStyle(d.bb, d.bi, d.bu)};white-space:pre-wrap;margin-top:6px">${esc(m.body || "Message")}</div>
@@ -402,7 +405,7 @@
         ${host ? `<div class="fine" style="color:${d.fg};opacity:.7;margin-top:6px">Opens ${esc(host)} after the user confirms leaving NavGati</div>` : ""}</div>`;
   }
   const bcTray = (m) => `<div class="bcp-tray"><b>NavGati</b> · now<div><b>${esc(m.title || "Title")}</b></div><div>${esc(m.body || "Message")}</div>
-        ${m.media ? `<img class="bcp-trayimg" alt="" src="${esc(m.media.url)}">` : ""}</div>`;
+        ${m.media ? `<img class="bcp-trayimg" alt="" src="${esc(picUrl(m))}">` : ""}</div>`;
   function bcPreviewHtml(m) {
     return `<h3 class="bcp-h">Collapsed · in-app banner & inbox row</h3>${bcCollapsed(m)}
       <h3 class="bcp-h">Expanded · opened card${m.popup ? " & launch pop-up" : ""}</h3>${bcExpanded(m)}
@@ -545,7 +548,7 @@
       const b64 = await new Promise((ok, no) => { const rd = new FileReader(); rd.onload = () => ok(String(rd.result).split(",")[1]); rd.onerror = no; rd.readAsDataURL(blob); });
       const r = await act(e.target, () => api("POST", "/broadcasts/media", {b64}),
           slim ? `Picture uploaded (made smaller: ${kb(f.size)} → ${kb(blob.size)}).` : `Picture uploaded (${kb(blob.size)}).`);
-      if (r) { BC.media = {url: r.url, kind: r.kind}; $("#bc-unpic").classList.remove("hidden"); drawPreview(); } else e.target.value = "";
+      if (r) { BC.media = {url: r.url, kind: r.kind, localUrl: URL.createObjectURL(blob)}; $("#bc-unpic").classList.remove("hidden"); drawPreview(); } else e.target.value = "";
     };
     $("#bc-unpic").onclick = () => { BC.media = null; $("#bc-file").value = ""; $("#bc-unpic").classList.add("hidden"); drawPreview(); };
     const drawAct = () => {
