@@ -3,6 +3,8 @@
 //   appConfig/android       update / force-update / maintenance
 //   appConfig/announcement  banner at the top of the app
 //   appConfig/legal         Grievance Officer shown in the app
+//   appConfig/testing       test phone numbers allowed past the 6-9 check
+//                           (testing phase only; empty = off)
 const express = require("express");
 const {db, FieldValue} = require("../lib/firebase");
 const {allow} = require("../lib/auth");
@@ -18,8 +20,8 @@ function stamp(req) {
 }
 
 r.get("/", allow("control.view"), async (_req, res) => {
-  const [features, android, announcement, legal] = await Promise.all(
-      ["features", "android", "announcement", "legal"].map((id) => cfg(id).get()));
+  const [features, android, announcement, legal, testing] = await Promise.all(
+      ["features", "android", "announcement", "legal", "testing"].map((id) => cfg(id).get()));
   const flags = (features.exists && features.get("flags")) || {};
   res.json({
     features: FEATURES.map((f) => ({...f, on: flags[f.key] !== false})),
@@ -29,6 +31,7 @@ r.get("/", allow("control.view"), async (_req, res) => {
     announcement: announcement.exists ?
       {...announcement.data(), updatedAt: iso(announcement.get("updatedAt"))} : {},
     legal: legal.exists ? {...legal.data(), updatedAt: iso(legal.get("updatedAt"))} : {},
+    testing: {phones: (testing.exists && testing.get("phones")) || [], updatedAt: iso(testing.exists && testing.get("updatedAt"))},
   });
 });
 
@@ -94,6 +97,20 @@ r.put("/legal", allow("control.edit"), async (req, res) => {
   await cfg("legal").set({...data, ...stamp(req)}, {merge: true});
   await audit(req, "control_legal", data);
   res.json({ok: true});
+});
+
+// Test phone numbers: the same numbers as Firebase › Authentication ›
+// Phone › "Phone numbers for testing". The app lets these past its
+// "must start with 6-9" check. Clear the list before launch.
+r.put("/testing", allow("control.edit"), async (req, res) => {
+  const raw = Array.isArray((req.body || {}).phones) ? req.body.phones : [];
+  const phones = [...new Set(raw.map((p) => String(p).replace(/\D/g, "").slice(-10)))];
+  if (phones.length > 20) throw bad("Up to 20 test numbers.");
+  const badOne = phones.find((p) => !/^\d{10}$/.test(p));
+  if (badOne !== undefined) throw bad("Each test number needs 10 digits.");
+  await cfg("testing").set({phones, ...stamp(req)});
+  await audit(req, "control_testing_phones", {count: phones.length});
+  res.json({ok: true, phones});
 });
 
 module.exports = r;

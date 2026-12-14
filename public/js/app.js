@@ -139,6 +139,7 @@
     {id: "companies", title: "Companies & plans", perm: "users.view", render: renderCompanies},
     {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments, badge: "pay"},
     {id: "market", title: "Fleet Market", perm: "market.view", render: renderMarket, badge: "market"},
+    {id: "languages", title: "App languages", perm: "i18n.view", render: renderLanguages},
     {id: "operations", title: "Operations", perm: "ops.view", render: renderOperations, badge: "ops"},
     {group: "Network"},
     {id: "intransit", title: "Loaded / in transit", perm: "network.view", render: renderInTransit},
@@ -313,6 +314,11 @@
             <label>Style<select id="b-level" ${dis}><option value="info">Information (blue)</option><option value="warning" ${an.level === "warning" ? "selected" : ""}>Warning (orange)</option></select></label>
             ${edit ? `<div class="actions"><button class="btn primary" id="save-banner">Save</button></div>` : ""}
           </div>
+          <div class="card section"><h2>Test phone numbers (testing phase only)</h2>
+            <p class="sub">Numbers you added in Firebase › Authentication › Phone › “Phone numbers for testing”. The app normally accepts only numbers starting with 6–9; these are let through so testers can sign in without a real SMS. <b>Clear this list before launch.</b></p>
+            <label>One 10-digit number per line (without +91)<textarea id="t-phones" rows="3" ${dis}>${esc((d.testing && d.testing.phones || []).join("\n"))}</textarea></label>
+            ${edit ? `<div class="actions"><button class="btn primary" id="save-testing">Save</button></div>` : ""}
+          </div>
           <div class="card section"><h2>Grievance Officer (shown in the app)</h2>
             <label>Name<input id="g-name" value="${esc(lg.grievanceName || "")}" ${dis}></label>
             <label>Email<input id="g-email" type="email" value="${esc(lg.grievanceEmail || "")}" ${dis}></label>
@@ -339,6 +345,8 @@
     $("#save-banner").onclick = (e) => act(e.target, () => api("PUT", "/control/announcement", {
       active: $("#b-on").checked, title: $("#b-title").value, body: $("#b-body").value,
       level: $("#b-level").value}), "Saved.");
+    $("#save-testing").onclick = (e) => act(e.target, () => api("PUT", "/control/testing", {
+      phones: $("#t-phones").value.split(/[\s,]+/).filter(Boolean)}), "Saved. The app picks it up on the next OTP attempt.");
     $("#save-legal").onclick = (e) => act(e.target, () => api("PUT", "/control/legal", {
       grievanceName: $("#g-name").value, grievanceEmail: $("#g-email").value,
       grievanceAddress: $("#g-addr").value}), "Saved.");
@@ -1404,7 +1412,12 @@
       total: (rows) => `${num(rows.length)} vehicles · ${num(rows.filter((r) => soonest(r) !== null && soonest(r) <= 30).length)} with a document due in 30 days`,
       open: openVehicle},
   };
-  const daysTo = (v) => { const t = Date.parse(v); return Number.isNaN(t) ? null : Math.floor((t - Date.now()) / 864e5); };
+  // Dates come as "2027-03-31" (RTO) or "31/03/2027" (typed in the app).
+  const daysTo = (v) => {
+    const m = String(v || "").match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+    const t = Date.parse(m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}T23:59:59+05:30` : v);
+    return Number.isNaN(t) ? null : Math.floor((t - Date.now()) / 864e5);
+  };
   // Prefer the RTO date from Surepass; fall back to the date typed in the app.
   const bestDate = (r, k) => (r.rto && r.rto[k]) || r.app[k] || "";
   const soonest = (r) => { const ds = ["insurance", "fitness", "permit", "puc"].map((k) => daysTo(bestDate(r, k))).filter((x) => x !== null); return ds.length ? Math.min(...ds) : null; };
@@ -1578,9 +1591,21 @@
     const m = modal(`<h2 class="mono">${esc(r.number)}</h2><p class="sub">${esc(r.company)} · ${esc(r.type)} ${esc(r.payload)}</p>
       <div class="table-wrap"><table><thead><tr><th>Document</th><th>Date in app</th><th>RTO date (Surepass)</th></tr></thead><tbody>
       ${row("insurance", "Insurance")}${row("fitness", "Fitness")}${row("permit", "Permit")}${row("puc", "PUC")}</tbody></table></div>
+      ${(r.docs || []).length ? `<h3 class="sub section">Every document in the app's Compliance Vault</h3><div class="table-wrap"><table><thead><tr><th>Document</th><th>Expires</th><th>Status</th></tr></thead><tbody>
+        ${r.docs.map((dd) => { const left = daysTo(dd.expiry); return `<tr><td>${esc(dd.name)}</td><td>${esc(dd.expiry || "—")}</td><td>${!dd.uploaded ? pill("not uploaded", "warn") : left === null ? "—" : left < 0 ? pill("expired", "bad") : left <= 30 ? pill(left + " days left", "warn") : pill("OK", "ok")}</td></tr>`; }).join("")}</tbody></table></div>` : ""}
+      <div id="vh-ch"></div>
       ${r.rcCheck ? `<p>${vPill(r.rcCheck.status)} checked ${fmtDate(r.rcCheck.checkedAt)}</p>${r.rcCheck.alerts.length ? `<div class="note warn">${r.rcCheck.alerts.map(esc).join("<br>")}</div>` : ""}` : `<p class="fine">Not checked with Surepass yet.</p>`}
-      <div class="actions">${can("verify.run") ? `<button class="btn" id="vh-check">Check RC with Surepass</button>` : ""}<button class="btn" data-close>Close</button></div>`);
+      <div class="actions">${can("verify.run") ? `<button class="btn" id="vh-challan">Check challans</button><button class="btn" id="vh-check">Check RC with Surepass</button>` : ""}<button class="btn" data-close>Close</button></div>`);
     if (can("verify.run")) $("#vh-check", m).onclick = () => { closeModal(); runCheck("rc", r.uid, "fleet_" + r.id, r.number, reload); };
+    if (can("verify.run")) $("#vh-challan", m).onclick = async (e) => {
+      const out = await act(e.target, () => api("POST", `/network/vehicles/${encodeURIComponent(r.uid)}/${encodeURIComponent(r.id)}/challan`));
+      if (!out) return;
+      const s = out.summary || {};
+      $("#vh-ch", m).innerHTML = `<div class="section">${!out.found ? `<div class="note">${esc(out.message || "No challans found.")}</div>` :
+        `<p>${s.pendingCount ? pill(`${s.pendingCount} pending · ${money(s.pendingAmount)}`, "bad") : pill("No pending challans", "ok")} <span class="fine">${out.fromCache ? "from today's earlier check (no charge)" : "checked now"}</span></p>
+        ${(s.items || []).length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Offence</th><th>Place</th><th>Amount</th><th>Status</th></tr></thead><tbody>${s.items.map((c) => `<tr><td>${esc(c.date || "—")}</td><td>${esc(c.offence || "—")}<div class="fine mono">${esc(c.no)}</div></td><td>${esc(c.place || "—")}</td><td class="mono">${money(c.amount)}</td><td>${esc(c.status)}</td></tr>`).join("")}</tbody></table></div>` : ""}`}
+        <p class="fine"><a href="https://echallan.parivahan.gov.in/index/accused-challan" target="_blank" rel="noopener">Open Parivahan e-challan</a> to pay or see details.</p></div>`;
+    };
   }
 
   // ── Payments & revenue ────────────────────────────────────────
@@ -1806,6 +1831,10 @@
           <div class="row"><label>Monthly limit (checks)<input id="vs-cap" type="number" min="0" max="5000" value="${esc(st.cap)}" ${setEdit ? "" : "disabled"}></label>
           <label>Mode<select id="vs-mode" ${setEdit ? "" : "disabled"}><option value="sandbox" ${st.mode === "sandbox" ? "selected" : ""}>Sandbox (test)</option><option value="live" ${st.mode === "live" ? "selected" : ""}>Live (real checks, paid)</option></select></label></div>
           <div class="switch-row"><span>Pause all checks</span><label class="switch"><input type="checkbox" id="vs-pause" ${st.paused ? "checked" : ""} ${setEdit ? "" : "disabled"}><span></span></label></div>
+          <h3 class="sub" style="margin-top:14px">Challan checks (pending traffic fines)</h3>
+          <p class="fine">Used by “Check challans” in the app (Fleet tab, Fleet Market) and on the Vehicles page. Ask Surepass sales to activate their challan API and give you its path. Results are re-used for 1 day. While this is off, the app opens the official Parivahan e-challan site instead.</p>
+          <div class="switch-row"><span>Challan checks on</span><label class="switch"><input type="checkbox" id="vs-ch-on" ${st.challan && st.challan.enabled ? "checked" : ""} ${setEdit ? "" : "disabled"}><span></span></label></div>
+          <label>Surepass challan path<input id="vs-ch-path" value="${esc((st.challan && st.challan.path) || "")}" ${setEdit ? "" : "disabled"}></label>
           ${setEdit ? `<div class="actions"><button class="btn primary" id="vs-save">Save settings</button></div>` : ""}</div>
         ${can("verify.run") ? `<div class="card"><h2>Check a number</h2><p class="sub">One-off lookup, not linked to a record. Paid unless checked in the last 180 days.</p>
           <div class="row"><label>What<select id="lk-type">${types.filter((t) => t.key !== "aadhaar").map((t) => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join("")}</select></label>
@@ -1825,7 +1854,8 @@
         const auto = {};
         document.querySelectorAll("[data-auto]").forEach((i) => (auto[i.dataset.auto] = i.checked));
         if ($("#vs-mode").value === "live" && st.mode !== "live" && !confirm("Switch to LIVE? Every check is then a real, paid Surepass call.")) return;
-        const ok = await act(e.target, () => api("PUT", "/verify/settings", {auto, monthlyCap: Number($("#vs-cap").value), mode: $("#vs-mode").value, paused: $("#vs-pause").checked}), "Settings saved.");
+        const ok = await act(e.target, () => api("PUT", "/verify/settings", {auto, monthlyCap: Number($("#vs-cap").value), mode: $("#vs-mode").value, paused: $("#vs-pause").checked,
+          challan: {enabled: $("#vs-ch-on").checked, path: $("#vs-ch-path").value.trim()}}), "Settings saved.");
         if (ok) renderVerify();
       };
     }
@@ -2198,6 +2228,56 @@
       }));
     };
     await draw();
+  }
+
+  // ── App languages (Bhashini) ──────────────────────────────────
+  async function renderLanguages() {
+    const d = await api("GET", "/i18n");
+    const edit = can("i18n.edit");
+    const cur = location.hash.split("/")[1] || "hi";
+    setPage(`${d.connected ? "" : `<div class="note warn">Bhashini isn't connected yet, so nothing can be translated automatically. Follow “Connect Bhashini” in README_START_HERE.md. You can still type translations by hand below.</div>`}
+      <p class="sub">The app's on-screen text (${num(d.total)} lines, collected from the app code) is translated once per language with Bhashini, checked here, and downloaded by the app when it changes. Names, numbers and anything users type stay as they are.</p>
+      <div class="grid">${d.langs.map((l) => `<div class="card kpi ${l.count >= d.total ? "" : "warn"}"><div class="n">${num(l.count)} / ${num(d.total)}</div><div class="l">${esc(l.name)}</div><div class="s">v${l.version}${l.updatedBy ? " · " + esc(l.updatedBy) : ""}</div></div>`).join("")}</div>
+      <div class="tabs section">${d.langs.map((l) => `<button data-lg="${l.code}" class="${l.code === cur ? "on" : ""}">${esc(l.name)}</button>`).join("")}</div>
+      <div class="toolbar"><input id="lg-q" placeholder="Search English or translation"><label class="fine"><input type="checkbox" id="lg-miss"> Only untranslated</label>
+        ${edit ? `<button class="btn primary" id="lg-run" ${d.connected ? "" : "disabled"}>Translate missing with Bhashini</button>` : ""}<span id="lg-prog" class="fine"></span></div>
+      <div id="lg-list"><div class="empty">Loading…</div></div>`);
+    document.querySelectorAll("[data-lg]").forEach((b) => (b.onclick = () => { location.hash = "languages/" + b.dataset.lg; }));
+    const draw = async () => {
+      const qs = new URLSearchParams({q: $("#lg-q").value.trim(), missing: $("#lg-miss").checked ? "1" : ""});
+      const rows = await api("GET", `/i18n/${cur}/entries?` + qs);
+      $("#lg-list").innerHTML = table([{label: "English (in the app)", html: (x) => esc(x.en).replace(/\n/g, "<br>")},
+        {label: "Translation", html: (x) => x.tr ? esc(x.tr).replace(/\n/g, "<br>") : `<span class="fine">— shows English —</span>`}], rows,
+        edit ? (x) => {
+          const m = modal(`<h2>Edit translation</h2><p class="sub">${esc(x.en)}</p>
+            <label>Translation (leave empty to show English)<textarea id="lg-tr" rows="3">${esc(x.tr)}</textarea></label>
+            <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="lg-save">Save</button></div>`);
+          $("#lg-save", m).onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", `/i18n/${cur}/entry`, {en: x.en, tr: $("#lg-tr", m).value.trim()}), "Saved. Phones get it on next open.");
+            if (ok) { closeModal(); draw(); }
+          };
+        } : null) + (rows.length >= 200 ? `<p class="fine">First 200 shown — search to narrow.</p>` : "");
+    };
+    $("#lg-q").oninput = () => { clearTimeout(renderLanguages.t); renderLanguages.t = setTimeout(draw, 300); };
+    $("#lg-miss").onchange = draw;
+    if (edit && d.connected) {
+      $("#lg-run").onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          for (;;) {
+            const out = await api("POST", `/i18n/${cur}/translate`, {limit: 100});
+            $("#lg-prog").textContent = `${num(out.total - out.left)} of ${num(out.total)} translated…`;
+            if (!out.left || !out.done) break;
+          }
+          toast("Done. Review the lines below; phones get the new text on next open.");
+        } catch (err) {
+          toast(err.message || "Bhashini failed.", true);
+        }
+        e.target.disabled = false;
+        draw();
+      };
+    }
+    draw();
   }
 
   // ── App insights ──────────────────────────────────────────────

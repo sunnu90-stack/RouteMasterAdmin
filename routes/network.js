@@ -10,6 +10,8 @@ const {last4} = require("../lib/mask");
 const {TRIP_PHASES, TRIP_PHASE_KEYS, ACTIVE_PHASES} = require("../lib/catalog");
 const {str, int, iso, bad, notFound} = require("../lib/http");
 const {syncReputation} = require("../lib/reputation");
+const {verifier} = require("../lib/verify");
+const {VerifyError} = require("../lib/surepass");
 
 const r = express.Router();
 const SAFE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -224,6 +226,8 @@ r.get("/vehicles", allow("network.view"), async (req, res) => {
     return {
       id: d.id, uid, company: owners[uid] || "", number: x.number || "", type: x.type || "",
       payload: x.payload || "", fuelType: x.fuelType || "", ownerName: x.ownerName || "",
+      docs: (x.docs || []).filter((dd) => dd && dd.name).map((dd) => ({name: String(dd.name).slice(0, 60),
+        uploaded: dd.isUploaded === true, expiry: dd.expiryDate && dd.expiryDate !== "Pending" ? String(dd.expiryDate) : ""})),
       app: {insurance: docExpiry(x.docs, "insur"), fitness: docExpiry(x.docs, "fitness"),
         permit: docExpiry(x.docs, "permit"), puc: docExpiry(x.docs, "puc")},
       rto: v ? {insurance: s.insuranceUpto || "", fitness: s.fitnessUpto || "",
@@ -231,6 +235,23 @@ r.get("/vehicles", allow("network.view"), async (req, res) => {
       rcCheck: v ? {status: v.status, alerts: v.alerts || [], checkedAt: iso(v.checkedAt)} : null,
     };
   })});
+});
+
+// Pending traffic challans for one vehicle (Surepass; switch in Document checks).
+r.post("/vehicles/:uid/:id/challan", allow("verify.run"), async (req, res) => {
+  const {uid, id} = req.params;
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(uid) || !/^[A-Za-z0-9_-]{1,160}$/.test(id)) throw bad("Invalid vehicle.");
+  const v = await db.collection("users").doc(uid).collection("fleet").doc(id).get();
+  if (!v.exists || !v.get("number")) throw bad("This vehicle has no number saved.");
+  try {
+    const out = await verifier.lookup("challan", {number: v.get("number")});
+    await audit(req, "challan_check", {uid, vehicleId: id, found: out.found, fromCache: out.fromCache,
+      pending: (out.summary || {}).pendingCount || 0});
+    res.json(out);
+  } catch (e) {
+    if (e instanceof VerifyError) throw bad(e.message);
+    throw e;
+  }
 });
 
 module.exports = r;

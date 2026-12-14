@@ -121,6 +121,28 @@ const {_store: store, _users: users} = fake;
   assert(store.get("marketAds/real1"), "real ads stay");
   assert.strictEqual(store.get("appConfig/market").demo, false);
 
+  // Test phone numbers (App control): cleaned to 10 digits, bad ones refused.
+  ok(await call("boss", "PUT", "/api/control/testing", {phones: ["+91 12345 67890", "1212121212", "1212121212"]}), "test phones");
+  assert.deepStrictEqual(store.get("appConfig/testing").phones, ["1234567890", "1212121212"]);
+  assert.strictEqual((await call("boss", "PUT", "/api/control/testing", {phones: ["12345"]})).status, 400);
+  r = await call("boss", "GET", "/api/control"); ok(r, "control");
+  assert.deepStrictEqual(r.body.testing.phones, ["1234567890", "1212121212"]);
+  ok(await call("boss", "PUT", "/api/control/testing", {phones: []}), "clear test phones");
+
+  // Challans: the summary reads common provider shapes; the vehicle
+  // route answers with a clear message while Surepass isn't connected.
+  const {VERIFY_TYPES} = require("../lib/surepass");
+  const sum = VERIFY_TYPES.challan.summarize({challan_details: [
+    {challan_number: "GJ123456789", challan_date: "12/11/2026", amount: "1,500", challan_status: "Pending", offense_details: "Overloading", state: "Gujarat"},
+    {challan_number: "GJ987654321", challan_date: "2026-08-01", fine: 500, status: "Paid"}]});
+  assert.strictEqual(sum.count, 2); assert.strictEqual(sum.pendingCount, 1); assert.strictEqual(sum.pendingAmount, 1500);
+  assert.strictEqual(sum.items[0].date, "2026-11-12"); assert(sum.items[0].no.endsWith("6789"));
+  put("users/seller001/fleet/v1", {number: "GJ01AB1234", docs: [{name: "Insurance", isUploaded: true, expiryDate: "01/01/2027"}]});
+  r = await call("boss", "POST", "/api/network/vehicles/seller001/v1/challan");
+  assert.strictEqual(r.status, 400); assert(/Surepass|switched off/i.test(r.body.error), JSON.stringify(r.body));
+  r = await call("boss", "GET", "/api/network/vehicles?uid=seller001"); ok(r, "vehicles");
+  assert.deepStrictEqual(r.body.rows[0].docs, [{name: "Insurance", uploaded: true, expiry: "01/01/2027"}]);
+
   server.close();
   console.log("All market tests passed.");
 })().catch((e) => {

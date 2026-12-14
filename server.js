@@ -67,6 +67,7 @@ api.use("/notes", require("./routes/notes"));
 api.use("/safety", require("./routes/safety"));
 api.use("/insights", require("./routes/insights"));
 api.use("/market", require("./routes/market"));
+api.use("/i18n", require("./routes/i18n"));
 app.use("/api", api);
 
 app.use((_req, _res, next) => next(new HttpError(404, "Not found")));

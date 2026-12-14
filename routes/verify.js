@@ -42,7 +42,12 @@ r.put("/settings", allow("verify.settings"), async (req, res) => {
     monthlyCap: int(b.monthlyCap, {min: 0, max: 5000, def: cur.monthlyCap}),
     paused: b.paused === undefined ? !!cur.paused : b.paused === true,
     auto, updatedBy: req.staff.email, updatedAt: FieldValue.serverTimestamp(),
+    challan: {
+      enabled: b.challan && b.challan.enabled !== undefined ? b.challan.enabled === true : !!cur.challan.enabled,
+      path: b.challan && b.challan.path !== undefined ? str(b.challan.path, 120) || cur.challan.path : cur.challan.path,
+    },
   };
+  if (!/^\/api\/v1\/[A-Za-z0-9/_-]+$/.test(data.challan.path)) throw bad("The challan path should look like /api/v1/...");
   await db.collection("verifySettings").doc("main").set(data, {merge: true});
   await audit(req, "verify_settings_changed", {mode: data.mode, monthlyCap: data.monthlyCap,
     paused: data.paused, auto});

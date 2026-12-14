@@ -35,6 +35,7 @@ Staff sign in with **email + password**, then a **6-digit code emailed** to that
 | **Company pop-up** | App version, notes & follow-ups, team members (remove a staff login), GPS hub data |
 | **Broadcasts** | Designer (background, text and accent colours, icon, bold / italic / underline) with a live preview of the collapsed banner, the expanded card / pop-up and the phone tray; promo pictures (JPG/PNG/WebP up to 1 MB, GIF up to 3 MB); "When tapped, open" (a load, load board, plans, codes, trips, documents, drivers, GPS hub, KredX, profile, inbox or a web page with a "leaving NavGati" notice); launch pop-ups for promos (times a day + last day); audience by plan, state, city or tick-box company list; **send now or schedule** (future only, up to 180 days); list with filters, Edit (new time / send now / cancel) and Stop pop-up |
 | **Fleet Market** (v4.4) | Used-truck marketplace in the app. Tabs: **Review** (approve / ask to fix / take down / feature, edit price and photos), **Live ads**, **Reported**, **Tokens** (check the UPI UTR → mark held: truck reserved and both phone numbers shown in the chat; later release to seller or refund), **Services & reports** (Assured inspections, RC transfers, reports, sales to bill the success fee), **Wanted**, **Demo chats** (answer as the demo seller), **Settings & demo** (fees, ad limits per plan, interstate tax rates, demo mode, load or delete the 32 demo ads). App switch: **App control → Fleet Market** |
+| **App languages** (v4.5) | The app's on-screen text in Hindi, Gujarati, Marathi, Punjabi, Tamil, Telugu, Kannada and Bengali. **Translate missing with Bhashini** fills a language; click any line to fix it by hand. Phones download a language when it changes. AI copilot answers in English are translated live by Bhashini |
 | **Reports** | Consolidated Excel (all sheets in one file) on demand. The slide deck is designed later |
 | **DPDP compliance, Audit log, AI usage, Reports, System health, Staff & roles** | As named |
 
@@ -254,3 +255,12 @@ Dockerfile, cloudbuild.yaml    Cloud Run image (cloudbuild is optional)
   the app. Nothing is sent from this page.
 - Promo pictures are made smaller automatically before they are uploaded.
 - Deploy: run `D:\Work\RouteMaster\v4_scripts\11_v43_console_deploy.bat`.
+
+
+## Connect Bhashini (app languages)
+
+1. Register at https://bhashini.gov.in (Bhashini / ULCA) and wait for approval.
+2. Sign in › **My Profile**: copy the **User ID** and the **ULCA API key**. Never paste them in chat or into the code.
+3. Run `D:\Work\RouteMaster\v4_scripts\set_bhashini_secrets.bat`. It asks for both values and stores them in Secret Manager.
+4. Run `15_ai_languages.bat` again (it redeploys the dashboard and the app backend so they pick up the keys).
+5. Dashboard › **App languages** › pick a language › **Translate missing with Bhashini**. Check the lines; fix any by clicking them.
