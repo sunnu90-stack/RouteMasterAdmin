@@ -247,3 +247,18 @@ input[type=color] { height: 38px; padding: 2px; min-width: 60px; }
 .ng-screen .msi { color: #38BDF8; }
 .ng-screen b { display: block; font-size: 17px; margin: 8px 0 6px; }
 .ng-screen p { color: #CBD5E1; font-size: 12px; margin: 0; }
+
+/* Fleet Market */
+.mk-thumb { display: block; width: 64px; height: 44px; border-radius: 8px; object-fit: cover; background: var(--pill-bg); }
+.mk-phs { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+.mk-ph { margin: 0; } .mk-ph img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 10px; background: var(--pill-bg); }
+.mk-ph figcaption { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.mk-rates { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 12px; margin-top: 10px; }
+.mk-rates label { font-size: 12px; }
+.mk-plan { width: 100%; margin-top: 12px; border-collapse: collapse; font-size: 13px; }
+.mk-plan th, .mk-plan td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+.mk-plan input { width: 90px; }
+.mk-chat { max-height: 340px; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; margin: 10px 0; }
+.mk-msg { max-width: 78%; padding: 8px 10px; border-radius: 10px; background: var(--pill-bg); font-size: 13px; }
+.mk-msg.seller { align-self: flex-end; background: var(--info-bg); }
+.mk-msg.system { align-self: center; background: var(--warn-bg); font-size: 12px; }

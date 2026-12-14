@@ -138,6 +138,7 @@
     {group: "Business"},
     {id: "companies", title: "Companies & plans", perm: "users.view", render: renderCompanies},
     {id: "payments", title: "Payments & revenue", perm: "payments.view", render: renderPayments, badge: "pay"},
+    {id: "market", title: "Fleet Market", perm: "market.view", render: renderMarket, badge: "market"},
     {id: "operations", title: "Operations", perm: "ops.view", render: renderOperations, badge: "ops"},
     {group: "Network"},
     {id: "intransit", title: "Loaded / in transit", perm: "network.view", render: renderInTransit},
@@ -1957,6 +1958,246 @@
         };
       }
     }
+  }
+
+  // ── Fleet Market (used trucks) ────────────────────────────────
+  const MK_BODY = {tipper: "Tipper", container: "Container", trailer: "Trailer / tractor", tanker: "Tanker", open: "Open body", lcv: "Light truck"};
+  const mkPrice = (l) => "₹" + Number(l || 0).toLocaleString("en-IN", {maximumFractionDigits: 2}) + " L";
+  const mkStatus = (a) => a.review === "down" ? pill("Taken down", "bad") : a.status === "sold" ? pill("Sold", "ok") :
+    a.status === "reserved" ? pill("Reserved", "info") : a.status === "paused" ? pill("Paused") :
+    a.review === "pending" ? pill("Live · in review", "warn") : a.review === "fix" ? pill("Asked to fix", "warn") : pill("Live", "ok");
+  const mkThumb = (a) => a.photos && a.photos[0] ? `<img class="mk-thumb" src="${esc(a.photos[0].url)}" alt="" loading="lazy">` : `<span class="mk-thumb"></span>`;
+
+  async function renderMarket() {
+    const tab = location.hash.split("/")[1] || "review";
+    const sum = await api("GET", "/market/summary");
+    BADGES.market = (sum.review + sum.tokensPending + sum.requestsOpen) || "";
+    buildNav();
+    document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.id === "market"));
+    const tabs = [["review", `Review (${sum.review})`], ["live", `Live ads (${sum.live})`], ["reported", `Reported (${sum.reported})`],
+      ["tokens", `Tokens (${sum.tokensPending})`], ["requests", `Services & reports (${sum.requestsOpen})`],
+      ["wanted", `Wanted (${sum.wantedOpen})`], ["chats", "Demo chats"], ["settings", "Settings & demo"]];
+    setPage(`${sum.demo ? `<div class="note warn"><b>Demo mode is ON.</b> ${num(sum.demoAds)} sample ads (tagged SAMPLE) show in the app. Turn it off in Settings & demo before real users join.</div>` : ""}
+      ${sum.enabled ? "" : `<div class="note warn">Fleet Market is switched off for app users.</div>`}
+      <div class="grid">
+        <div class="card kpi"><div class="n">${num(sum.live)}</div><div class="l">Live ads</div><div class="s">${num(sum.liveReal)} real · ${num(sum.demoAds)} demo</div></div>
+        <div class="card kpi ${sum.review ? "warn" : ""}"><div class="n">${num(sum.review)}</div><div class="l">Waiting review</div></div>
+        <div class="card kpi blue"><div class="n">${num(sum.reserved)}</div><div class="l">Reserved (token held)</div></div>
+        <div class="card kpi ${sum.tokensPending ? "warn" : ""}"><div class="n">${num(sum.tokensPending)}</div><div class="l">Tokens to confirm</div></div>
+        <div class="card kpi tan"><div class="n">${num(sum.sold)}</div><div class="l">Sold</div></div>
+      </div>
+      <div class="tabs section">${tabs.map(([k, l]) => `<button data-mk="${k}" class="${k === tab ? "on" : ""}">${esc(l)}</button>`).join("")}</div>
+      <div id="mk"><div class="empty">Loading…</div></div>`);
+    document.querySelectorAll("[data-mk]").forEach((b) => (b.onclick = () => { location.hash = "market/" + b.dataset.mk; }));
+    const box = $("#mk");
+    const edit = can("market.edit");
+    if (["review", "live", "reported"].includes(tab)) {
+      const view = tab === "live" ? (sessionStorage.getItem("mk-view") || "live") : tab;
+      const rows = await api("GET", "/market/ads?view=" + view);
+      box.innerHTML = (tab === "review" ? `<div class="note">New ads go live at once. Check photos, price and papers, then approve, ask the seller to fix something, or take the ad down. Target: within 24 hours.</div>` :
+        tab === "reported" ? `<div class="note">Ads users reported. Open one to see it; take it down or restore it. Reports also appear under Services & reports.</div>` :
+        `<div class="toolbar section"><select id="mk-view">${[["live", "Live & reserved"], ["sold", "Sold"], ["demo", "Demo ads"], ["removed", "Taken down / removed"], ["all", "All"]]
+          .map(([v, l]) => `<option value="${v}" ${v === view ? "selected" : ""}>${l}</option>`).join("")}</select></div>`) +
+        table([{label: "", html: mkThumb}, {label: "Vehicle", html: (a) => `<b>${esc(a.title)}</b>${a.demo ? " " + pill("SAMPLE", "tan") : ""}<div class="fine">${esc(a.year)} · ${esc(MK_BODY[a.body] || a.body)} · ${num(a.km)} km</div>`},
+          {label: "Price", html: (a) => `<span class="mono">${mkPrice(a.priceL)}</span>`},
+          {label: "Where", html: (a) => `${esc(a.city)}, ${esc(a.stateName)}`},
+          {label: "Seller", html: (a) => `${esc(a.sellerName)}<div class="fine">${a.sellerKind === "dealer" ? "Dealer" : "Fleet owner"}</div>`},
+          {label: "Leads", key: "leads"}, {label: "Reports", key: "reports"},
+          {label: "Status", html: mkStatus}, {label: "Posted", html: (a) => fmtDate(a.createdAt)}], rows, (a) => openMarketAd(a, edit));
+      const v = $("#mk-view");
+      if (v) v.onchange = () => { sessionStorage.setItem("mk-view", v.value); route(); };
+    } else if (tab === "tokens") {
+      const view = sessionStorage.getItem("mk-tv") || "pending";
+      const rows = await api("GET", "/market/tokens?view=" + view);
+      box.innerHTML = `<div class="note">Buyers pay the token by UPI to NavGati's UPI ID and enter the UTR in the app. Check the UTR in the bank app, then mark it <b>held</b>: the truck is reserved and both phone numbers are shown in the chat. When the sale closes, <b>release</b> it to the seller (less the booking and success fee); if the deal falls through, <b>refund</b> it.</div>
+        <div class="toolbar section"><select id="mk-tv">${[["pending", "To confirm"], ["held", "Held"], ["done", "Released / refunded / rejected"], ["all", "All"]]
+          .map(([v, l]) => `<option value="${v}" ${v === view ? "selected" : ""}>${l}</option>`).join("")}</select></div>` +
+        table([{label: "Claimed", html: (t) => fmtDate(t.createdAt)}, {label: "Vehicle", html: (t) => `<b>${esc(t.adTitle)}</b>${t.demo ? " " + pill("SAMPLE", "tan") : ""}`},
+          {label: "Buyer → seller", html: (t) => `${esc(t.buyerName)} → ${esc(t.sellerName)}`},
+          {label: "Amount", html: (t) => `<span class="mono">${money(t.amount)}</span>`}, {label: "UTR", html: (t) => `<span class="mono">${esc(t.utr)}</span>`},
+          {label: "Status", html: (t) => pill(t.status, t.status === "pending" ? "warn" : t.status === "held" ? "info" : t.status === "released" ? "ok" : "")},
+          {label: "Hold until", html: (t) => t.holdUntil ? fmtDate(t.holdUntil) : "—"}], rows, (t) => {
+          const btns = t.status === "pending" ? [["held", "UTR checked · mark held", "primary"], ["rejected", "Reject (not received)", "danger"]] :
+            t.status === "held" ? [["released", "Sale done · release to seller", "primary"], ["refunded", "Refund to buyer", "danger"]] : [];
+          const m = modal(`<h2>${esc(t.adTitle)}</h2><p class="sub">${esc(t.buyerName)} → ${esc(t.sellerName)} · ${money(t.amount)} · UTR <span class="mono">${esc(t.utr)}</span></p>
+            ${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}
+            ${edit && btns.length ? `<label>Note (needed to reject or refund; both sides see it)<input id="tk-note" maxlength="300"></label>
+              <div class="actions">${btns.map(([s, l, c]) => `<button class="btn ${c}" data-tk="${s}">${esc(l)}</button>`).join("")}</div>` : ""}
+            <div class="actions"><button class="btn" data-close>Close</button></div>`);
+          m.querySelectorAll("[data-tk]").forEach((b) => (b.onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/market/tokens/" + encodeURIComponent(t.id), {status: b.dataset.tk, note: $("#tk-note", m).value}), "Saved.");
+            if (ok) { closeModal(); route(); }
+          }));
+        });
+      $("#mk-tv").onchange = () => { sessionStorage.setItem("mk-tv", $("#mk-tv").value); route(); };
+    } else if (tab === "requests") {
+      const kind = sessionStorage.getItem("mk-rk") || "all";
+      const view = sessionStorage.getItem("mk-rv") || "open";
+      const rows = await api("GET", `/market/requests?kind=${kind}&view=${view}`);
+      const KN = {inspection: "Assured inspection", transfer: "RC transfer service", report: "Report", sold: "Marked sold"};
+      box.innerHTML = `<div class="note">Paid services booked in the app (inspection, RC transfer), ads reported by users, and sales sellers marked as Sold (bill the success fee).</div>
+        <div class="toolbar section"><select id="mk-rk">${[["all", "All kinds"], ["inspection", "Inspections"], ["transfer", "RC transfers"], ["report", "Reports"], ["sold", "Sales"]]
+          .map(([v, l]) => `<option value="${v}" ${v === kind ? "selected" : ""}>${l}</option>`).join("")}</select>
+          <select id="mk-rv">${[["open", "Open"], ["done", "Done / closed"], ["all", "All"]].map(([v, l]) => `<option value="${v}" ${v === view ? "selected" : ""}>${l}</option>`).join("")}</select></div>` +
+        table([{label: "When", html: (q) => fmtDate(q.createdAt)}, {label: "Kind", html: (q) => pill(KN[q.kind] || q.kind, q.kind === "report" ? "bad" : q.kind === "sold" ? "ok" : "info")},
+          {label: "Vehicle", html: (q) => `<b>${esc(q.adTitle)}</b>`}, {label: "From", key: "name"},
+          {label: "Details", html: (q) => esc(q.kind === "report" ? q.reason : q.kind === "sold" ? `Sold to ${q.soldToName} for ${mkPrice(q.soldPriceL)} · fee ${money(q.successFee)}` :
+            q.kind === "transfer" ? `${q.fromState} → ${q.toState} · govt approx ${money(q.estimate)} · fee ${money(q.fee)}` : `Fee ${money(q.fee)}`) + (q.note ? `<div class="fine">${esc(q.note)}</div>` : "")},
+          {label: "Status", html: (q) => pill(q.status.replace("_", " "), q.status === "open" ? "warn" : q.status === "in_progress" ? "info" : "ok")}], rows, (q) => {
+          const m = modal(`<h2>${esc(KN[q.kind] || q.kind)}: ${esc(q.adTitle)}</h2><p class="sub">${esc(q.name)} · ${fmtDate(q.createdAt)}</p>
+            ${q.staffNote ? `<div class="note">${esc(q.staffNote)}</div>` : ""}
+            ${edit ? `<label>Note (the user sees it for services)<input id="rq-note" maxlength="300" value="${esc(q.staffNote)}"></label>
+              <div class="actions">${q.kind === "report" ? `<button class="btn" data-rq="closed">No action needed</button><button class="btn danger" data-rq="done">Valid · take the ad down</button>` :
+                `<button class="btn" data-rq="in_progress">In progress</button><button class="btn" data-rq="closed">Close</button><button class="btn primary" data-rq="done">Done</button>`}</div>` : ""}
+            <div class="actions"><button class="btn" id="rq-ad">Open the ad</button><button class="btn" data-close>Close</button></div>`);
+          $("#rq-ad", m).onclick = async () => {
+            const all = await api("GET", "/market/ads?view=all");
+            const a = all.find((x) => x.id === q.adId);
+            if (a) openMarketAd(a, edit); else toast("That ad no longer exists.", true);
+          };
+          m.querySelectorAll("[data-rq]").forEach((b) => (b.onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/market/requests/" + encodeURIComponent(q.id), {status: b.dataset.rq, note: $("#rq-note", m).value}), "Saved.");
+            if (ok) { closeModal(); route(); }
+          }));
+        });
+      $("#mk-rk").onchange = () => { sessionStorage.setItem("mk-rk", $("#mk-rk").value); route(); };
+      $("#mk-rv").onchange = () => { sessionStorage.setItem("mk-rv", $("#mk-rv").value); route(); };
+    } else if (tab === "wanted") {
+      const rows = await api("GET", "/market/wanted");
+      box.innerHTML = `<div class="note">What buyers are looking for. Sellers with a matching truck can answer from the app.</div>` +
+        table([{label: "Posted", html: (w) => fmtDate(w.createdAt)}, {label: "Needs", html: (w) => `<b>${esc(w.need)}</b>${w.demo ? " " + pill("SAMPLE", "tan") : ""}<div class="fine">${esc(w.notes)}</div>`},
+          {label: "Budget", html: (w) => w.budgetL ? "up to " + mkPrice(w.budgetL) : "—"}, {label: "Where", html: (w) => `${esc(w.area)}, ${esc(w.stateName)}`},
+          {label: "By", key: "needBy"}, {label: "From", key: "name"}, {label: "Status", html: (w) => pill(w.status, w.status === "open" ? "ok" : "")}], rows, (w) => {
+          if (!edit) return;
+          const m = modal(`<h2>${esc(w.need)}</h2><p class="sub">${esc(w.name)} · ${esc(w.area)}, ${esc(w.stateName)}</p>
+            <div class="actions"><button class="btn" data-wn="open">Re-open</button><button class="btn" data-wn="closed">Close</button><button class="btn danger" data-wn="removed">Remove</button></div>
+            <div class="actions"><button class="btn" data-close>Cancel</button></div>`);
+          m.querySelectorAll("[data-wn]").forEach((b) => (b.onclick = async (e) => {
+            const ok = await act(e.target, () => api("PUT", "/market/wanted/" + encodeURIComponent(w.id), {status: b.dataset.wn}), "Saved.");
+            if (ok) { closeModal(); route(); }
+          }));
+        });
+    } else if (tab === "chats") {
+      const rows = await api("GET", "/market/chats");
+      box.innerHTML = `<div class="note">Chats that testers start on demo ads. Answer as the demo seller so a demo feels real: reply, accept or decline an offer. Real users' chats are private and never shown here.</div>` +
+        table([{label: "Last message", html: (c) => fmtDate(c.lastAt)}, {label: "Vehicle", html: (c) => `<b>${esc(c.adTitle)}</b><div class="fine">${esc(c.sellerName)}</div>`},
+          {label: "Buyer", key: "buyerName"}, {label: "Last", html: (c) => `${c.lastBy === "navgati-demo" ? "You: " : ""}${esc(c.lastText)}`},
+          {label: "Offer", html: (c) => c.offerL ? `${mkPrice(c.offerL)} ${pill(c.offerStatus || "sent", c.offerStatus === "accepted" ? "ok" : "warn")}` : "—"},
+          {label: "Token", html: (c) => c.tokenStatus ? pill(c.tokenStatus, "info") : "—"}], rows, (c) => openDemoChat(c, edit));
+    } else {
+      const st = await api("GET", "/market/settings");
+      const c = st.config;
+      const set = can("market.settings");
+      const dis = set ? "" : "disabled";
+      const n = (idv, v, label, extra = "") => `<label>${esc(label)}<input id="${idv}" type="number" value="${esc(v)}" ${extra} ${dis}></label>`;
+      const tiers = ME.catalog && ME.catalog.tiers ? ME.catalog.tiers : ["Free", "Basic", "Pro", "Enterprise"];
+      box.innerHTML = `<div class="card"><h2>Market switches</h2>
+          <div class="switch-row"><span><b>Fleet Market on in the app</b></span><label class="switch"><input type="checkbox" id="ms-en" ${c.enabled !== false ? "checked" : ""} ${dis}><span></span></label></div>
+          <div class="switch-row"><span><b>Demo mode</b><div class="fine">Shows the 32 sample ads (tagged SAMPLE) to everyone in the app</div></span><label class="switch"><input type="checkbox" id="ms-demo" ${c.demo ? "checked" : ""} ${dis}><span></span></label></div>
+          ${set ? `<div class="actions" style="justify-content:flex-start"><button class="btn" id="ms-seed">Load / reset the 32 demo ads</button><button class="btn danger" id="ms-clear">Delete all demo ads & chats</button></div>` : ""}
+        </div>
+        <div class="card section"><h2>Money</h2><div class="row">
+          ${n("ms-token", c.tokenAmount, "Token amount (₹)")}${n("ms-book", c.bookingFee, "Booking fee kept from token (₹)")}${n("ms-hold", c.holdHours, "Hold time (hours)")}
+          ${n("ms-insp", c.inspectionFee, "Assured inspection (₹)")}${n("ms-tsame", c.transferFeeSame, "RC transfer, same state (₹)")}${n("ms-tint", c.transferFeeInter, "RC transfer, interstate (₹)")}</div>
+          <p class="fine">The token is paid to the UPI ID set in Payments & revenue › settings.</p>
+          <table class="mk-plan"><thead><tr><th>Plan</th>${tiers.map((t) => `<th>${esc(t)}</th>`).join("")}</tr></thead><tbody>
+            <tr><td>Live ads allowed</td>${c.adLimits.map((v, i) => `<td><input class="ms-lim" data-i="${i}" type="number" min="0" value="${esc(v)}" ${dis}></td>`).join("")}</tr>
+            <tr><td>Success fee on Sold (%)</td>${c.successFeePct.map((v, i) => `<td><input class="ms-fee" data-i="${i}" type="number" step="0.05" min="0" value="${esc(v)}" ${dis}></td>`).join("")}</tr>
+          </tbody></table>
+        </div>
+        <div class="card section"><h2>Rules</h2><div class="row">
+          ${n("ms-photos", c.maxPhotos, "Photos per ad")}${n("ms-review", c.reviewHours, "Review within (hours)")}${n("ms-reports", c.hideAfterReports, "Hide ad after this many reports")}</div></div>
+        <div class="card section"><h2>Interstate transfer estimate</h2>
+          <p class="fine">The app shows buyers in another state: buyer-state road tax (rate % × price × remaining life of 15 years) + the fixed charges below. The seller-state refund is shown separately (this share of its pro-rata tax). <b>These rates are working placeholders</b> — check each state's goods-vehicle tax schedule on Vahan before real buyers see them.</p>
+          <div class="row">${n("ms-noc", c.fixedFees.noc, "NOC (₹)")}${n("ms-rereg", c.fixedFees.rereg, "Re-registration + RC (₹)")}${n("ms-fit", c.fixedFees.fitness, "Fitness (₹)")}
+            ${n("ms-hsrp", c.fixedFees.hsrp, "HSRP plates (₹)")}${n("ms-permit", c.fixedFees.permit, "National permit (₹)")}${n("ms-refund", c.refundShare, "Refund share (0–1)", 'step="0.05" min="0" max="1"')}</div>
+          <div class="mk-rates">${st.states.map((s) => `<label>${esc(s.name)}<input class="ms-rate" data-c="${esc(s.code)}" type="number" step="0.5" min="0" max="30" value="${esc(c.stateRates[s.code])}" ${dis}></label>`).join("")}</div>
+        </div>
+        ${set ? `<div class="actions"><button class="btn primary" id="ms-save">Save settings</button></div>` : ""}`;
+      if (!set) return;
+      const val = (idv) => Number($("#" + idv).value);
+      $("#ms-save").onclick = async (e) => {
+        const rates = {};
+        document.querySelectorAll(".ms-rate").forEach((i) => (rates[i.dataset.c] = Number(i.value)));
+        const ok = await act(e.target, () => api("PUT", "/market/settings", {enabled: $("#ms-en").checked, demo: $("#ms-demo").checked,
+          tokenAmount: val("ms-token"), bookingFee: val("ms-book"), holdHours: val("ms-hold"), inspectionFee: val("ms-insp"),
+          transferFeeSame: val("ms-tsame"), transferFeeInter: val("ms-tint"), maxPhotos: val("ms-photos"), reviewHours: val("ms-review"),
+          hideAfterReports: val("ms-reports"), refundShare: val("ms-refund"),
+          adLimits: [...document.querySelectorAll(".ms-lim")].map((i) => Number(i.value)),
+          successFeePct: [...document.querySelectorAll(".ms-fee")].map((i) => Number(i.value)),
+          fixedFees: {noc: val("ms-noc"), rereg: val("ms-rereg"), fitness: val("ms-fit"), hsrp: val("ms-hsrp"), permit: val("ms-permit")},
+          stateRates: rates}), "Saved. The app picks it up on next open.");
+        if (ok) route();
+      };
+      $("#ms-seed").onclick = async (e) => {
+        if (!confirm("Load the 32 demo ads and 3 Wanted posts, and switch demo mode on? Demo ads you edited are reset.")) return;
+        const ok = await act(e.target, () => api("POST", "/market/demo/seed"), "Demo ads loaded.");
+        if (ok) route();
+      };
+      $("#ms-clear").onclick = async (e) => {
+        if (!confirm("Delete every demo ad, demo Wanted post and chat on demo ads, and switch demo mode off?")) return;
+        const ok = await act(e.target, () => api("DELETE", "/market/demo"), "Demo data deleted.");
+        if (ok) route();
+      };
+    }
+  }
+
+  function openMarketAd(a, edit) {
+    const photos = (a.photos || []).map((p, i) => `<figure class="mk-ph"><img src="${esc(p.url)}" alt="Photo ${i + 1}" loading="lazy"><figcaption>${esc(p.credit || "")}${p.source ? ` · <a href="${esc(p.source)}" target="_blank" rel="noopener">source</a>` : ""}</figcaption></figure>`).join("");
+    const m = modal(`<h2>${esc(a.title)} ${a.demo ? pill("SAMPLE", "tan") : ""}</h2>
+      <p class="sub">${mkPrice(a.priceL)} · ${esc(a.year)} · ${esc(MK_BODY[a.body] || a.body)} · ${num(a.gvwT)} t GVW · ${num(a.km)} km · ${a.permit === "national" ? "National permit" : "State permit"} · ${esc(a.city)}, ${esc(a.stateName)}</p>
+      <div>${mkStatus(a)} ${a.featured ? pill("Featured", "info") : ""} ${a.photoMatch && a.photoMatch !== "exact" && a.photoMatch !== "own" ? pill(a.photoMatch === "series" ? "Photo: same series" : "Photo: similar model", "warn") : ""}</div>
+      <div class="mk-phs section">${photos || `<div class="empty">No photos</div>`}</div>
+      <p>${esc(a.description)}</p>
+      <p class="fine">Seller: ${esc(a.sellerName)} (${a.sellerKind === "dealer" ? "dealer" : "fleet owner"}) · ${num(a.leads)} leads · ${num(a.reports)} reports${a.reviewNote ? " · Note: " + esc(a.reviewNote) : ""}</p>
+      ${edit ? `<label>Note to the seller (needed to ask for a fix or take down)<input id="ad-note" maxlength="300"></label>
+        <div class="actions" style="justify-content:flex-start">
+          ${a.review !== "approved" || a.review === "down" ? `<button class="btn primary" data-ad="approve">Approve</button>` : ""}
+          <button class="btn" data-ad="fix">Ask to fix</button>
+          ${a.review === "down" ? `<button class="btn" data-ad="restore">Restore</button>` : `<button class="btn danger" data-ad="down">Take down</button>`}
+          <button class="btn" data-ad="${a.featured ? "unfeature" : "feature"}">${a.featured ? "Remove from featured" : "Feature on home"}</button>
+        </div>
+        <details class="section"><summary>Edit price or photos</summary>
+          <div class="row"><label>Price (lakh)<input id="ad-price" type="number" step="0.05" value="${esc(a.priceL)}"></label>
+          <label>Photo match<select id="ad-match">${[["exact", "Exact model"], ["series", "Same series"], ["similar", "Similar model"], ["own", "Seller's own photo"]]
+            .map(([v, l]) => `<option value="${v}" ${v === a.photoMatch ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+          <label>Photos — one per line: https address | credit<textarea id="ad-photos" rows="4">${esc((a.photos || []).map((p) => p.url + " | " + (p.credit || "")).join("\n"))}</textarea></label>
+          <div class="actions"><button class="btn" id="ad-save">Save changes</button></div>
+        </details>` : ""}
+      <div class="actions"><button class="btn" data-close>Close</button></div>`);
+    if (!edit) return;
+    m.querySelectorAll("[data-ad]").forEach((b) => (b.onclick = async (e) => {
+      const ok = await act(e.target, () => api("PUT", "/market/ads/" + encodeURIComponent(a.id), {action: b.dataset.ad, note: $("#ad-note", m).value}), "Saved.");
+      if (ok) { closeModal(); route(); }
+    }));
+    $("#ad-save", m).onclick = async (e) => {
+      const photos = $("#ad-photos", m).value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+        const [url, ...rest] = l.split("|");
+        const old = (a.photos || []).find((p) => p.url === url.trim());
+        return {url: url.trim(), credit: rest.join("|").trim(), source: old ? old.source : ""};
+      });
+      const ok = await act(e.target, () => api("PUT", "/market/ads/" + encodeURIComponent(a.id), {action: "edit",
+        priceL: Number($("#ad-price", m).value), photoMatch: $("#ad-match", m).value, photos}), "Saved.");
+      if (ok) { closeModal(); route(); }
+    };
+  }
+
+  async function openDemoChat(c, edit) {
+    const draw = async () => {
+      const msgs = await api("GET", "/market/chats/" + encodeURIComponent(c.id) + "/msgs");
+      const m = modal(`<h2>${esc(c.adTitle)}</h2><p class="sub">${esc(c.buyerName)} ↔ ${esc(c.sellerName)} (you answer as the seller)</p>
+        <div class="mk-chat">${msgs.map((x) => `<div class="mk-msg ${x.from}">${x.kind === "offer" ? `<b>Offer: ${mkPrice(x.amountL)}</b><br>` : ""}${esc(x.text)}<div class="fine">${fmtDate(x.at)}</div></div>`).join("") || `<div class="empty">No messages yet.</div>`}</div>
+        ${edit ? `<label>Reply<input id="dc-text" maxlength="500"></label>
+          <div class="actions">${c.offerStatus === "sent" ? `<button class="btn" data-dc="decline">Decline offer</button><button class="btn" data-dc="accept">Accept offer</button>` : ""}<button class="btn primary" data-dc="text">Send</button></div>` : ""}
+        <div class="actions"><button class="btn" data-close>Close</button></div>`);
+      const list = $(".mk-chat", m);
+      list.scrollTop = list.scrollHeight;
+      m.querySelectorAll("[data-dc]").forEach((b) => (b.onclick = async (e) => {
+        const ok = await act(e.target, () => api("POST", "/market/chats/" + encodeURIComponent(c.id) + "/msgs", {kind: b.dataset.dc, text: $("#dc-text", m).value}), "Sent.");
+        if (ok) { if (b.dataset.dc !== "text") c.offerStatus = b.dataset.dc === "accept" ? "accepted" : "declined"; draw(); }
+      }));
+    };
+    await draw();
   }
 
   // ── App insights ──────────────────────────────────────────────

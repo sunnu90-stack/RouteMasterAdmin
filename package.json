@@ -13,7 +13,7 @@
     "dev": "node --watch server.js",
     "check": "node --check server.js && node scripts/check-syntax.js",
     "create-superadmin": "node scripts/create-superadmin.js",
-    "test": "node test/smoke.test.js && node test/features.test.js && node test/broadcasts.test.js"
+    "test": "node test/smoke.test.js && node test/features.test.js && node test/broadcasts.test.js && node test/market.test.js"
   },
   "dependencies": {
     "compression": "^1.8.2",
